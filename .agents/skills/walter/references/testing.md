@@ -39,6 +39,18 @@ Go builds derive the revision from VCS metadata; ko and Nix embed it with `-X ma
 
 Submit the exact candidate and baseline commits through the operator's external Tekton installation (see [operator entry points](operations.md#installing-walter-as-an-oci-container)). A successful run must include module verification, Go tests, vet, race detection, static build, real Chromium UI/SSE tests, browser-module vet and visual captures/self-comparison. Release runs repeat those checks for the reviewed ref and return the source SHA and immutable image digest. GitHub no longer runs CI; keep the evidence with the reviewed change.
 
+### Application-owned CI checks
+
+`bash ci/check.sh go` runs the existing module, unit, vet, race and static-build checks. `bash ci/check.sh browser` runs the existing Chromium tests, vet, candidate/baseline captures and identical-image self-comparison. These are the two required check modes. The external runner checks out the selected commit, invokes the script from that commit (not from main or the CI configuration), and treats nonzero exit status as failure. It provides the pinned Go/Chromium/GCC/git/jq toolchain, temporary HOME, trust-domain-local Go caches, UTC locale and a Kata-isolated execution environment. The browser mode requires:
+
+- `CI_REVISION` and `CI_BASELINE`: the exact full lowercase commit SHAs.
+- `CI_BASE_ROOT`: a separate checkout at the exact baseline SHA.
+- `CI_ARTIFACTS`: a directory reserved for synthetic artifacts of the current run.
+
+The browser mode deliberately uses Chromium without its own sandbox **only inside the documented Kata CI environment**. Use the normal Go browser commands above for local testing. The runner owns artifact retention and publication; this script receives no registry, Kubernetes or Git-write credentials. It must not publish images, change deployment state or rely on credentials. Keep the existing visual scenario IDs and assertions unchanged when modifying the CI entry point.
+
+The migration to this entry point is coordinated with the GitOps repository: old CI definitions remain usable while this script is introduced. Once GitOps invokes it, both release branches must contain it; historical commits without the script fail closed rather than silently skipping checks.
+
 The native Nix package remains independent of the fast CI path. In a clean checkout run:
 
 ```sh
