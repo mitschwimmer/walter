@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"io/fs"
+	"log"
 	"log/slog"
 	"net"
 	"net/http"
@@ -252,7 +253,7 @@ func run() error {
 	}
 	slog.Info("storage.recovery_completed", "duration_ms", elapsedMS(started))
 	a := &App{cfg: cfg, store: store, auth: auth, client: inferenceClient(cfg.GenerationTimeout), active: map[string]bool{}}
-	srv := &http.Server{Addr: cfg.Listen, Handler: a.routes(), ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16384, BaseContext: func(_ net.Listener) context.Context { return ctx }}
+	srv := &http.Server{Addr: cfg.Listen, Handler: a.routes(), ErrorLog: log.New(safeHTTPErrorWriter{}, "", 0), ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16384, BaseContext: func(_ net.Listener) context.Context { return ctx }}
 	listener, err := net.Listen("tcp", cfg.Listen)
 	if err != nil {
 		logFailure(ctx, "listen_http", err)
@@ -280,4 +281,13 @@ func run() error {
 		slog.Info("service.shutdown_completed", "duration_ms", elapsedMS(started))
 		return nil
 	}
+}
+
+// net/http error output may include a panic value, stack, or remote address.
+// The request recorder reports the correlated failure first.
+type safeHTTPErrorWriter struct{}
+
+func (safeHTTPErrorWriter) Write(p []byte) (int, error) {
+	slog.Error("http.server_error")
+	return len(p), nil
 }

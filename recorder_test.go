@@ -211,7 +211,7 @@ func TestConcurrentRequestRecorders(t *testing.T) {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				logger.Debug("inference started", "count", r.Header.Get("Test-Operation")[0])
+				logger.Debug("inference started", "count", int(r.Header.Get("Test-Operation")[0]))
 			}()
 		}
 		wg.Wait()

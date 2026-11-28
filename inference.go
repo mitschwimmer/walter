@@ -377,7 +377,7 @@ func (a *App) message(w http.ResponseWriter, r *http.Request, u string) {
 		return
 	}
 	logger := requestLogger(r.Context())
-	logger.DebugContext(r.Context(), "input.validated", "input_bytes", len(input.Content), "output_limit_bytes", 16000)
+	logger.DebugContext(r.Context(), "input.validated", "input_bytes", len(input.Content), "input_limit_bytes", 16000)
 	if !a.reserve(u) {
 		requestRejected(r, "generation_active")
 		problem(w, 409, "Eine Antwort läuft bereits.")

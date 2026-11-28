@@ -107,7 +107,7 @@ func (h *requestHandler) Enabled(_ context.Context, level slog.Level) bool {
 }
 
 func (h *requestHandler) Handle(ctx context.Context, record slog.Record) error {
-	record = redactRecord(record)
+	record = redactRecordBudget(record, diagnosticAttrLimit-h.scopedAttrs, h.depth)
 	f := h.recorder
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -244,6 +244,8 @@ func (f *requestRecorder) finish(ctx context.Context) {
 			application = "failed"
 		case slices.Contains(f.failures, "cancelled"):
 			application = "cancelled"
+		case slices.Contains(f.failures, "deadline_exceeded"):
+			application = "failed"
 		case f.status >= 400 && f.status < 500:
 			application = "rejected"
 		case f.status >= 500:
@@ -261,6 +263,8 @@ func (f *requestRecorder) finish(ctx context.Context) {
 		switch {
 		case slices.Contains(f.failures, "panic") || slices.Contains(f.failures, "cancelled") || slices.Contains(f.failures, "deadline_exceeded"):
 			delivery = "interrupted"
+		case f.status == 0:
+			delivery = "unknown"
 		default:
 			delivery = "complete"
 		}
@@ -284,6 +288,10 @@ func (f *requestRecorder) finish(ctx context.Context) {
 
 // Retain only fixed event names and bounded, allowlisted values before buffering.
 func redactRecord(record slog.Record) slog.Record {
+	return redactRecordBudget(record, diagnosticAttrLimit, 0)
+}
+
+func redactRecordBudget(record slog.Record, budget, depth int) slog.Record {
 	message := record.Message
 	if !slices.Contains(diagnosticMessages, message) {
 		message = "diagnostic event"
@@ -294,7 +302,7 @@ func redactRecord(record slog.Record) slog.Record {
 		attrs = append(attrs, attr)
 		return len(attrs) < diagnosticAttrLimit
 	})
-	safe.AddAttrs(redactAttrs(attrs)...)
+	safe.AddAttrs(redactAttrsBudget(attrs, &budget, depth)...)
 	return safe
 }
 
@@ -309,7 +317,7 @@ func redactAttrsBudget(attrs []slog.Attr, budget *int, depth int) []slog.Attr {
 		if *budget == 0 {
 			break
 		}
-		*budget--
+		*budget = *budget - 1
 		value := attr.Value.Resolve()
 		if value.Kind() == slog.KindGroup {
 			if depth < diagnosticGroupDepth && (attr.Key == "" || safeGroup(attr.Key) == attr.Key) {
