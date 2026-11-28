@@ -33,7 +33,7 @@ func TestGenerationFailureReports(t *testing.T) {
 			t.Cleanup(func() { slog.SetDefault(previous) })
 			a := testApp(t)
 			a.cfg.Backend = "openai"
-			a.cfg.Quick = map[string]any{"max_tokens": float64(512)}
+			a.cfg.Quick = map[string]any{"max_tokens": float64(512), "reasoning_budget_tokens": float64(128)}
 			a.cfg.MaxOutput = 4096
 			c := fixture()
 			c.Thinking = "quick"
@@ -62,6 +62,18 @@ func TestGenerationFailureReports(t *testing.T) {
 			if response.Code != 200 || !strings.Contains(response.Body.String(), "event: error") {
 				t.Fatal(response.Code, response.Body.String())
 			}
+			wantCode := map[string]string{
+				"length": "output_limit_reached", "missing_done": "upstream_connection_failed",
+				"incomplete": "upstream_protocol", "bad_json": "upstream_protocol",
+				"provider_error": "upstream_stream_error", "unknown_finish": "upstream_protocol",
+				"bad_frame": "upstream_connection_failed", "double_failure": "reply_save_failed",
+			}[tc.name]
+			if !strings.Contains(response.Body.String(), "\"code\":\""+wantCode+"\"") {
+				t.Fatal("wrong client error code", response.Body.String())
+			}
+			if got := strings.Contains(response.Body.String(), "Die bisherige Antwort wurde gespeichert."); got == tc.storageFails {
+				t.Fatal("incorrect client persistence claim", response.Body.String())
+			}
 			if strings.Contains(output.String(), "SECRET") || strings.Contains(output.String(), upstream.URL) {
 				t.Fatal("sensitive diagnostic data leaked")
 			}
@@ -87,7 +99,7 @@ func TestGenerationFailureReports(t *testing.T) {
 						found["saved"] = true
 					}
 				case "inference.planned":
-					if record["max_tokens"] != float64(512) {
+					if record["max_tokens"] != float64(512) || record["reasoning_budget_tokens"] != float64(128) {
 						t.Fatal("wrong effective budget", record)
 					}
 					found[msg] = true

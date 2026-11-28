@@ -1,0 +1,16 @@
+{
+  "id": "chat.reply.output-limit",
+  "description": "Token budget exhausted with a persisted partial response and specific diagnostic code",
+  "fixture": "limited-reply",
+  "checkpoints": [
+    "error"
+  ],
+  "viewports": [
+    "desktop",
+    "mobile"
+  ],
+  "themes": [
+    "light",
+    "dark"
+  ]
+}

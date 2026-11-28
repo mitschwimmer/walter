@@ -199,6 +199,16 @@ func validateSetting(backend, key string, value any) error {
 			return errors.New("must be a JSON object")
 		}
 		return validateTemplateSettings(kwargs)
+	case "reasoning_budget_tokens":
+		// Optional provider extension, deliberately not part of portable defaults.
+		if backend != "openai" {
+			return errors.New("requires an OpenAI-compatible provider supporting reasoning_budget_tokens")
+		}
+		n, ok := value.(float64)
+		if !ok || math.IsNaN(n) || math.IsInf(n, 0) || n < 1 || n > math.MaxInt32 || n != math.Trunc(n) {
+			return errors.New("must be a positive 32-bit integer")
+		}
+		return nil
 	case "max_tokens", "top_k", "temperature", "top_p", "min_p", "presence_penalty", "repeat_penalty":
 		return validateSamplingNumber(backend, key, value)
 	default:

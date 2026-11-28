@@ -334,17 +334,16 @@ func (a *App) infer(ctx context.Context, c *Conversation, delta func(string) err
 			if choice.Finish != nil {
 				finishObserved = true
 				finishReason = safeEnum("finish_reason", *choice.Finish)
-				if finishReason != "stop" {
-					switch finishReason {
-					case "length":
-						return diagnose("upstream_limit", "output_limit_reached", "consume_stream", nil)
-					case "content_filter":
-						return diagnose("upstream_error", "upstream_content_filter", "consume_stream", nil)
-					default:
-						return diagnose("upstream_protocol", "upstream_finish_reason", "consume_stream", nil)
-					}
+				switch finishReason {
+				case "stop":
+					finished = true
+				case "length":
+					// Keep any valid answer text in this final chunk before failing.
+				case "content_filter":
+					return diagnose("upstream_error", "upstream_content_filter", "consume_stream", nil)
+				default:
+					return diagnose("upstream_protocol", "upstream_finish_reason", "consume_stream", nil)
 				}
-				finished = true
 			}
 			if text := choice.Delta.Content; text != "" {
 				if !utf8.ValidString(text) {
@@ -364,6 +363,9 @@ func (a *App) infer(ctx context.Context, c *Conversation, delta func(string) err
 				if err := delta(text); err != nil {
 					return err
 				}
+			}
+			if choice.Finish != nil && finishReason == "length" {
+				return diagnose("upstream_limit", "output_limit_reached", "consume_stream", nil)
 			}
 		}
 		return nil
@@ -482,13 +484,13 @@ func (a *App) message(w http.ResponseWriter, r *http.Request, u string) {
 	if saveErr := a.saveConversation(r.Context(), "save_reply", u, c); saveErr != nil {
 		requestOutcome(r.Context(), "", "failed", "")
 		logFailure(r.Context(), "save_reply", saveErr)
-		a.deliverReplyError(w, r, map[string]string{"error": "Antwort konnte nicht gespeichert werden. Bitte Chat neu laden."})
+		a.deliverReplyError(w, r, map[string]string{"code": "reply_save_failed", "error": "Walter konnte die Antwort nicht speichern. Bitte öffne das Gespräch erneut, bevor du die Frage wiederholst."})
 		return
 	}
 	requestOutcome(r.Context(), "", "saved", "")
 	logger.InfoContext(r.Context(), "reply persisted", "outcome", reply.Status, "output_bytes", len(reply.Content))
 	if err != nil {
-		a.deliverReplyError(w, r, map[string]string{"error": "Antwort unterbrochen. Bitte erneut versuchen.", "status": reply.Status})
+		a.deliverReplyError(w, r, replyErrorPayload(err, reply.Status))
 		return
 	}
 	if err := event(w, "done", map[string]string{"message_id": reply.ID}); err != nil {
@@ -498,6 +500,49 @@ func (a *App) message(w http.ResponseWriter, r *http.Request, u string) {
 	}
 	requestOutcome(r.Context(), "", "", "complete")
 	logger.DebugContext(r.Context(), "response.event", "event", "done", "result", "success")
+}
+
+// Called only after the final reply state has been saved successfully. Never
+// expose an upstream error body or arbitrary error string to the browser.
+func replyErrorPayload(err error, status string) map[string]string {
+	c := classifyError(err)
+	code, message := "reply_failed", "Walter konnte die Antwort nicht abschließen."
+	switch c.reason {
+	case "output_limit_reached":
+		code, message = "output_limit_reached", "Das Tokenbudget für diese Antwort wurde ausgeschöpft."
+	case "local_output_limit":
+		code, message = "local_output_limit", "Die Antwort hat Walters Größenlimit erreicht."
+	case "deadline_exceeded", "timeout":
+		code, message = "reply_timeout", "Die Zeit für die Antwortgenerierung ist abgelaufen."
+	case "upstream_content_filter":
+		code, message = "upstream_content_filter", "Das Modell hat die Antwort aufgrund seiner Inhaltsfilter beendet."
+	case "upstream_http_status":
+		var upstream *upstreamStatusError
+		if errors.As(err, &upstream) && (upstream.status == 400 || upstream.status == 413) {
+			code, message = "upstream_rejected", "Das Modell hat die Anfrage abgelehnt. Falls das Gespräch sehr lang ist, beginne ein neues Gespräch."
+		} else {
+			code, message = "upstream_unavailable", "Der Modelldienst konnte die Anfrage gerade nicht verarbeiten."
+		}
+	case "upstream_stream_error":
+		code, message = "upstream_stream_error", "Der Modelldienst hat die Antwortgenerierung mit einem Fehler beendet."
+	case "missing_terminal_marker", "incomplete_sse_frame", "unexpected_eof", "connection_reset", "broken_pipe", "connection_refused", "transport_error", "sse_read_failed":
+		code, message = "upstream_connection_failed", "Die Verbindung zum Modelldienst ist fehlgeschlagen oder wurde unterbrochen."
+	case "malformed_stream_event", "unexpected_content_type", "incomplete_answer", "upstream_finish_reason", "sse_event_too_large", "invalid_utf8":
+		code, message = "upstream_protocol", "Das Modell hat keine vollständig verarbeitbare Antwort geliefert."
+	case "render_failed":
+		code, message = "reply_render_failed", "Walter konnte die Antwort nicht darstellen."
+	case "cancelled":
+		code, message = "reply_cancelled", "Die Antwortgenerierung wurde abgebrochen."
+	}
+	if c.phase == "write" || c.phase == "flush" {
+		code, message = "reply_delivery_failed", "Walter konnte die Antwort nicht vollständig an deinen Browser übertragen."
+	}
+	if status == "partial" {
+		message += " Die bisherige Antwort wurde gespeichert."
+	} else if status == "failed" {
+		message += " Es liegt kein Antworttext vor."
+	}
+	return map[string]string{"code": code, "error": message, "status": status}
 }
 
 func (a *App) deliverReplyError(w http.ResponseWriter, r *http.Request, payload map[string]string) {

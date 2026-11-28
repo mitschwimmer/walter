@@ -94,7 +94,7 @@ Use the `openai` backend for the streaming Chat Completions API. It shares
 Walter's cancellation, persistence and SSE handling, but sends no llama.cpp
 extensions (`reasoning_format`, progress/timing requests or template flags).
 Profiles accept `temperature`, `top_p`, `presence_penalty`, `max_tokens` and
-an explicitly configured `reasoning_effort` when the provider supports it.
+an explicitly configured `reasoning_effort` or `reasoning_budget_tokens` when the provider supports it. The latter is a positive 32-bit integer and a provider extension, not a portable Chat Completions parameter.
 llama.cpp-only profile settings fail startup rather than being silently ignored.
 Remove existing llama.cpp profile overrides when switching backends.
 
@@ -114,11 +114,25 @@ WALTER_MODEL=qwen3.8-flash-next-iq3_s
 WALTER_INFERENCE_API_KEY_FILE=/run/secrets/walter-strata
 ```
 
-Leave `WALTER_LLAMA_ENDPOINT`, `WALTER_QUICK_JSON` and
-`WALTER_THOUGHTFUL_JSON` unset to use these defaults. Strata's pi configuration
-declares no `reasoning_effort` support, so do not add that setting for this model.
-Its declared output limit is 4096 tokens and context window is 32768; these are
-configuration metadata, not live measurements.
+Leave `WALTER_LLAMA_ENDPOINT` unset. Do not assume a model supports
+`reasoning_effort` merely because the endpoint accepts OpenAI requests.
+Strata 0.2.20 supports `reasoning_budget_tokens` to close thinking early and
+`fit_max_tokens` (enabled by default) to fit a positive output cap to the
+remaining context. For a verified 32768-token Strata deployment, configure:
+
+```text
+WALTER_QUICK_JSON={"max_tokens":32768,"reasoning_budget_tokens":512}
+WALTER_THOUGHTFUL_JSON={"max_tokens":32768,"reasoning_budget_tokens":4096}
+```
+
+This allocates the remaining context to the current completion rather than
+reserving space for future turns. The reasoning budget is part of, not
+additional to, the completion budget. These are deployment policy values,
+not measured model limits or generic OpenAI defaults. Strata can shorten the
+cap/budget to fit and reject a prompt that leaves too little room; Walter's
+history byte limit still applies. Never send provider-specific settings to
+an unverified backend. Log the requested effective profile, not an assumed
+upstream-clamped budget.
 
 Provide Walter with its own runtime credential and network access. Pi's
 `__strata_api_key__` is a placeholder replaced by its Agent Vault proxy and is
@@ -165,7 +179,12 @@ endpoint. No OpenAI Responses or Anthropic Messages adapter is included.
   every 100 ms thereafter while text changes, including during upstream pauses.
   Remaining text is flushed before completion or upstream failure;
   `done` means a complete reply was saved and synced. `error` is controlled,
-  contains no upstream body or prompt. Delivery of `done` can itself fail after
+  contains no upstream body or prompt. An error event includes a stable
+  application `code` and controlled German `error` message; a successfully
+  persisted failed or partial reply also includes its `status`. Never claim
+  that a partial reply was saved if final persistence failed. `length` is a
+  partial/failed outcome, not completion; retain valid text in the final
+  length chunk. Delivery of `done` can itself fail after
   persistence; reopening the chat is authoritative. If persistence fails after
   generation, the pending record remains; inspect storage and restart recovery.
 - Each SSE event has a 15-second write/flush deadline, cleared after the event
