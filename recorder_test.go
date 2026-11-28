@@ -412,7 +412,11 @@ func TestHandledMetadataFailureIsRecorded(t *testing.T) {
 	}), diagnosticSink(&output))
 	handler.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/", nil))
 	records := diagnosticRecords(t, &output)
-	if records[1]["operation"] != "context_capacity" || records[1]["status_code"] != float64(404) || records[len(records)-1]["msg"] != "request failed" {
+	found := false
+	for _, record := range records {
+		if record["msg"] == "operation failed" && record["operation"] == "context_capacity" && record["status_code"] == float64(404) { found = true }
+	}
+	if !found || records[len(records)-1]["msg"] != "request failed" {
 		t.Fatal(records)
 	}
 }
