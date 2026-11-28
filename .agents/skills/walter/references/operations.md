@@ -43,7 +43,7 @@ The old GitHub OCI workflow and source Dockerfile have been retired. Do not infe
 | Shutdown | SIGTERM, allow at least 20 seconds |
 | Replicas | One writer per data directory |
 
-For Incus OCI installation, declare the pinned image, one private NIC, a protected
+For an independent Incus OCI installation (not the maintainer's Kubernetes homelab), declare the pinned image, one private NIC, a protected
 persistent volume at `/data`, and runtime configuration in the infrastructure
 repository. Restrict app access to the TLS proxy and inference access to trusted
 backends on both IPv4 and IPv6. Do not publish app port 8080 directly. The image
@@ -88,8 +88,9 @@ to Walter. Context usage is unknown for this backend.
 
 ## HTTPS proxy
 
-Caddy terminates TLS and proxies private HTTP. Keep Caddy configuration under
-its existing configuration owner. The reverse proxy needs progressive flushing:
+Terminate TLS at the deployment's designated HTTPS gateway and proxy to Walter over private HTTP. Preserve incremental SSE delivery and align proxy timeout budgets with generation limits. Discover the actual gateway, routing and timeout configuration from the current infrastructure owner; for the maintainer's homelab follow the GitOps documentation linked above. Do not deploy or configure an additional reverse proxy there from this guide.
+
+For an independent installation using Caddy, the following is an illustrative configuration for progressive flushing:
 
 ```caddyfile
 reverse_proxy PRIVATE_WALTER_ADDRESS:8080 {
