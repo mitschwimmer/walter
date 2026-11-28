@@ -1,11 +1,13 @@
 package main
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -63,14 +65,14 @@ func (s *Store) load(user, id string) (*Conversation, error) {
 		return nil, errMissing
 	}
 	if err != nil {
-		return nil, err
+		return nil, storageError("storage_read", err)
 	}
 	var c Conversation
 	err = json.Unmarshal(b, &c)
 	if err == nil && c.ID != id {
-		err = errors.New("invalid stored id")
+		return &c, diagnose("persistence", "invalid_stored_id", "persistence", nil)
 	}
-	return &c, err
+	return &c, storageError("storage_decode", err)
 }
 func (s *Store) Get(user, id string) (*Conversation, error) {
 	s.mu.Lock()
@@ -84,28 +86,29 @@ func (s *Store) Save(user string, c *Conversation) error {
 }
 func (s *Store) save(user string, c *Conversation) error {
 	if !validID.MatchString(c.ID) {
-		return errors.New("invalid id")
+		return diagnose("validation", "invalid_id", "persistence", nil)
 	}
 	dir := s.dir(user)
 	if err := os.MkdirAll(dir, 0700); err != nil {
-		return err
+		return storageError("storage_mkdir", err)
 	}
 	b, err := json.MarshalIndent(c, "", "  ")
 	if err != nil {
-		return err
+		return storageError("storage_encode", err)
 	}
 	f, err := os.CreateTemp(dir, ".write-*")
 	if err != nil {
-		return err
+		return storageError("storage_create", err)
 	}
 	defer os.Remove(f.Name())
-	if err = f.Chmod(0600); err == nil {
+	if err = storageError("storage_chmod", f.Chmod(0600)); err == nil {
 		_, err = f.Write(b)
+		err = storageError("storage_write", err)
 	}
 	if err == nil {
-		err = f.Sync()
+		err = storageError("storage_sync", f.Sync())
 	}
-	closeErr := f.Close()
+	closeErr := storageError("storage_close", f.Close())
 	if err == nil {
 		err = closeErr
 	}
@@ -113,9 +116,9 @@ func (s *Store) save(user string, c *Conversation) error {
 		return err
 	}
 	if err = os.Rename(f.Name(), filepath.Join(dir, c.ID+".json")); err != nil {
-		return err
+		return storageError("storage_rename", err)
 	}
-	return syncDir(dir)
+	return storageError("storage_dir_sync", syncDir(dir))
 }
 func syncDir(dir string) error {
 	f, err := os.Open(dir)
@@ -164,9 +167,9 @@ func (s *Store) Delete(user, id string) error {
 		return err
 	}
 	if err := os.Remove(filepath.Join(s.dir(user), id+".json")); err != nil {
-		return err
+		return storageError("storage_remove", err)
 	}
-	return syncDir(s.dir(user))
+	return storageError("storage_dir_sync", syncDir(s.dir(user)))
 }
 
 // Pending generations cannot survive process restart. Recover before accepting traffic.
@@ -216,4 +219,46 @@ func (s *Store) recoverConversation(user, id string) error {
 	}
 	c.Updated = time.Now().UTC()
 	return s.save(user, c)
+}
+
+func storageStarted(ctx context.Context, operation string, records int) {
+	requestLogger(ctx).DebugContext(ctx, "storage.started", "operation", operation, "record_count", records)
+}
+
+func storageCompleted(ctx context.Context, operation string, started time.Time, records int, err error) {
+	result := "success"
+	if err != nil {
+		result = "failed"
+	}
+	level := slog.LevelDebug
+	if err == nil && (operation == "save_submission" || operation == "save_reply" || operation == "create_conversation" || operation == "delete_conversation") {
+		level = slog.LevelInfo
+	}
+	requestLogger(ctx).Log(ctx, level, "storage.completed", "operation", operation, "duration_ms", elapsedMS(started), "record_count", records, "result", result)
+}
+
+func (a *App) loadConversation(ctx context.Context, user, id string) (*Conversation, error) {
+	started := time.Now()
+	storageStarted(ctx, "load_conversation", 1)
+	c, err := a.store.Get(user, id)
+	storageCompleted(ctx, "load_conversation", started, 1, err)
+	if err == nil {
+		requestLogger(ctx).DebugContext(ctx, "storage.completed", "operation", "get_conversation", "message_count", len(c.Messages), "result", "success")
+	}
+	return c, err
+}
+
+func (a *App) saveConversation(ctx context.Context, operation, user string, c *Conversation) error {
+	started := time.Now()
+	storageStarted(ctx, operation, len(c.Messages))
+	err := a.store.Save(user, c)
+	storageCompleted(ctx, operation, started, len(c.Messages), err)
+	return err
+}
+
+func storageError(reason string, err error) error {
+	if err == nil {
+		return nil
+	}
+	return diagnose("persistence", reason, "persistence", err)
 }

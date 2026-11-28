@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -143,10 +142,10 @@ func TestRecorderScopesOrderingOverflowAndRelease(t *testing.T) {
 	sink := diagnosticSink(&output)
 	f := &requestRecorder{output: sink}
 	handler := &requestHandler{recorder: f, output: sink}
-	logger := slog.New(handler).With("operation", "before_group", "token", "SECRET").WithGroup("inference").With("status_code", 503).WithGroup("storage")
+	logger := slog.New(handler).With("operation", "generate_reply", "token", "SECRET").WithGroup("inference").With("status_code", 503).WithGroup("storage")
 	when := time.Date(2026, 10, 28, 12, 0, 0, 0, time.UTC)
 	record := slog.NewRecord(when, slog.LevelDebug, "inference started", 0)
-	record.AddAttrs(slog.String("operation", "inside_group"), slog.String("prompt", "SECRET"), slog.Group("", slog.Bool("timeout", true)), slog.Group("upstream", slog.Int("errno", 5), slog.String("token", "SECRET")))
+	record.AddAttrs(slog.String("operation", "save_reply"), slog.String("prompt", "SECRET"), slog.Group("", slog.Bool("timeout", true)), slog.Group("upstream", slog.Int("errno", 5), slog.String("token", "SECRET")))
 	if err := logger.Handler().Handle(context.Background(), record); err != nil {
 		t.Fatal(err)
 	}
@@ -155,20 +154,21 @@ func TestRecorderScopesOrderingOverflowAndRelease(t *testing.T) {
 	for i := 1; i < requestRecordLimit+5; i++ {
 		slog.New(handler).Debug("inference started", "status_code", i)
 	}
-	// Even an error dropped by the buffer must cause a flush.
-	slog.New(handler).Error("operation failed")
+	// A late failure must survive the full ordinary buffer.
+	f.fail("application_error")
+	slog.New(handler).Error("operation failed", "operation", "generate_reply")
 	f.finish(context.Background())
 	f.finish(context.Background())
 	records := diagnosticRecords(t, &output)
-	if len(records) != requestRecordLimit+1 || records[len(records)-1]["dropped_records"] != float64(6) {
+	if len(records) != requestPrefixLimit+requestTailLimit+2 || records[len(records)-1]["dropped_records"] != float64(requestRecordLimit+5-requestPrefixLimit-requestTailLimit) {
 		t.Fatal("wrong overflow/finalization", len(records), records[len(records)-1])
 	}
 	first := records[0]
-	if first["time"] != when.Format(time.RFC3339) || first["level"] != "DEBUG" || first["operation"] != "before_group" {
+	if first["time"] != when.Format(time.RFC3339) || first["level"] != "DEBUG" || first["operation"] != "generate_reply" {
 		t.Fatal(first)
 	}
 	inference := first["inference"].(map[string]any)
-	if inference["status_code"] != float64(503) || inference["storage"].(map[string]any)["operation"] != "inside_group" {
+	if inference["status_code"] != float64(503) || inference["storage"].(map[string]any)["operation"] != "save_reply" {
 		t.Fatal(first)
 	}
 	storage := inference["storage"].(map[string]any)
@@ -181,10 +181,18 @@ func TestRecorderScopesOrderingOverflowAndRelease(t *testing.T) {
 	if f.records != nil || f.failures != nil {
 		t.Fatal("retained completed request data")
 	}
-	for i := 1; i < requestRecordLimit; i++ {
+	for i := 1; i < requestPrefixLimit; i++ {
 		if records[i]["status_code"] != float64(i) {
-			t.Fatal("replay reordered", records[i])
+			t.Fatal("initial context lost", records[i])
 		}
+	}
+	for i := 0; i < requestTailLimit; i++ {
+		if records[requestPrefixLimit+i]["status_code"] != float64(requestRecordLimit+5-requestTailLimit+i) {
+			t.Fatal("recent context lost", records[requestPrefixLimit+i])
+		}
+	}
+	if records[len(records)-2]["operation"] != "generate_reply" {
+		t.Fatal("failure evidence lost")
 	}
 	// Work using an expired logger is diagnosed without reopening the buffer.
 	logger.Error("operation failed")
@@ -203,7 +211,7 @@ func TestConcurrentRequestRecorders(t *testing.T) {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				logger.Debug("inference started", "operation", r.Header.Get("Test-Operation"))
+				logger.Debug("inference started", "count", int(r.Header.Get("Test-Operation")[0]))
 			}()
 		}
 		wg.Wait()
@@ -217,7 +225,7 @@ func TestConcurrentRequestRecorders(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			r := httptest.NewRequest("GET", "/", nil)
-			r.Header.Set("Test-Operation", fmt.Sprintf("request_%d", i))
+			r.Header.Set("Test-Operation", string(rune('A'+i)))
 			if i%2 == 0 {
 				r.Header.Set("Test-Fail", "yes")
 			}
@@ -225,13 +233,13 @@ func TestConcurrentRequestRecorders(t *testing.T) {
 		}()
 	}
 	wg.Wait()
-	owners := map[string]string{}
+	owners := map[string]float64{}
 	summaries := map[string]int{}
 	counts := map[string]int{}
 	for _, record := range diagnosticRecords(t, &output) {
 		id := record["request_id"].(string)
-		if operation, ok := record["operation"].(string); ok {
-			if old := owners[id]; old != "" && old != operation {
+		if operation, ok := record["count"].(float64); ok {
+			if old := owners[id]; old != 0 && old != operation {
 				t.Fatal("mixed requests", old, operation)
 			}
 			owners[id] = operation
@@ -404,7 +412,11 @@ func TestHandledMetadataFailureIsRecorded(t *testing.T) {
 	}), diagnosticSink(&output))
 	handler.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/", nil))
 	records := diagnosticRecords(t, &output)
-	if records[1]["operation"] != "context_capacity" || records[1]["status_code"] != float64(404) || records[len(records)-1]["msg"] != "request failed" {
+	found := false
+	for _, record := range records {
+		if record["msg"] == "operation failed" && record["operation"] == "context_capacity" && record["status_code"] == float64(404) { found = true }
+	}
+	if !found || records[len(records)-1]["msg"] != "request failed" {
 		t.Fatal(records)
 	}
 }

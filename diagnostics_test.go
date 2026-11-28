@@ -29,7 +29,7 @@ func TestDiagnosticsDoNotLogSensitiveErrorText(t *testing.T) {
 		&oauth2.RetrieveError{Response: &http.Response{StatusCode: 401}, Body: []byte(secret), ErrorCode: secret},
 		&upstreamStatusError{status: 503},
 	} {
-		logFailure(context.Background(), "test_operation", err)
+		logFailure(context.Background(), "load_configuration", err)
 	}
 	if strings.Contains(output.String(), secret) {
 		t.Fatal("sensitive error text entered logs")
@@ -47,7 +47,7 @@ func TestDiagnosticsDoNotLogSensitiveErrorText(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if disk["operation"] != "test_operation" || disk["error_kind"] != "disk_full" || disk["filesystem_operation"] != "open" {
+	if disk["operation"] != "load_configuration" || disk["error_kind"] != "disk_full" || disk["filesystem_operation"] != "open" {
 		t.Fatal("filesystem cause not recorded")
 	}
 	if token["status_code"] != float64(401) || upstream["status_code"] != float64(503) {

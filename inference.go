@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
+	"mime"
 	"net/http"
 	"strings"
 	"time"
@@ -17,16 +19,19 @@ import (
 func event(w http.ResponseWriter, name string, v any) error {
 	b, err := json.Marshal(v)
 	if err != nil {
-		return err
+		return diagnose("downstream", "response_encoding", "prepare", err)
 	}
 	rc := http.NewResponseController(w)
 	_ = rc.SetWriteDeadline(time.Now().Add(15 * time.Second))
 	// Bound the write and flush, not the time spent waiting for inference.
 	defer rc.SetWriteDeadline(time.Time{})
 	if _, err = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", name, b); err != nil {
-		return err
+		return diagnose("downstream", "write_failed", "write", err)
 	}
-	return rc.Flush()
+	if err := rc.Flush(); err != nil {
+		return diagnose("downstream", "flush_failed", "flush", err)
+	}
+	return nil
 }
 
 // SSE data can span lines and transport chunks. Never equate reads with events.
@@ -34,7 +39,14 @@ const maxSSEEventBytes = 1 << 20
 
 func consumeSSE(r io.Reader, consume func(string) error) error {
 	scan := bufio.NewScanner(r)
-	scan.Buffer(make([]byte, 4096), maxSSEEventBytes)
+	scan.Buffer(make([]byte, 4096), maxSSEEventBytes+1)
+	scan.Split(func(data []byte, atEOF bool) (int, []byte, error) {
+		advance, token, err := bufio.ScanLines(data, atEOF)
+		if len(token) > maxSSEEventBytes || (advance == 0 && len(data) >= maxSSEEventBytes) {
+			return 0, nil, diagnose("local_limit", "sse_event_too_large", "consume_stream", nil)
+		}
+		return advance, token, err
+	})
 	var lines []string
 	size := 0
 	for scan.Scan() {
@@ -53,16 +65,20 @@ func consumeSSE(r io.Reader, consume func(string) error) error {
 			data := strings.TrimPrefix(strings.TrimPrefix(line, "data:"), " ")
 			size += len(data) + 1 // Include separators, even for empty data lines.
 			if size > maxSSEEventBytes {
-				return errors.New("SSE event too large")
+				return diagnose("local_limit", "sse_event_too_large", "consume_stream", nil)
 			}
 			lines = append(lines, data)
 		}
 	}
 	if err := scan.Err(); err != nil {
-		return err
+		var detail *diagnosticError
+		if errors.As(err, &detail) {
+			return err
+		}
+		return diagnose("upstream_protocol", "sse_read_failed", "consume_stream", err)
 	}
 	if len(lines) > 0 {
-		return errors.New("incomplete SSE frame")
+		return diagnose("upstream_protocol", "incomplete_sse_frame", "consume_stream", nil)
 	}
 	return nil
 }
@@ -94,39 +110,130 @@ func inferenceClient(timeout time.Duration) *http.Client {
 }
 
 func (a *App) authorizeInference(req *http.Request) {
+	if id := requestCorrelationID(req.Context()); id != "" && a.cfg.Backend == "llamacpp" {
+		req.Header.Set("X-Walter-Request-ID", id)
+	}
 	if a.cfg.APIKey != "" {
 		req.Header.Set("Authorization", "Bearer "+a.cfg.APIKey)
 	}
 }
 
-func (a *App) infer(ctx context.Context, c *Conversation, delta func(string) error, progress func(inferenceProgress) error) error {
-	requestLogger(ctx).DebugContext(ctx, "inference started")
-	payload := a.inferencePayload(c, conversationMessages(c), c.Thinking)
+// Count wire bytes without retaining or copying the SSE payload.
+type countedReader struct {
+	io.Reader
+	bytes int64
+}
+
+func (r *countedReader) Read(p []byte) (int, error) {
+	n, err := r.Reader.Read(p)
+	r.bytes += int64(n)
+	return n, err
+}
+
+func diagnosticMediaType(header string) string {
+	if header == "" {
+		return "missing"
+	}
+	media, _, err := mime.ParseMediaType(header)
+	if err == nil && (media == "text/event-stream" || media == "application/json") {
+		return media
+	}
+	return "other"
+}
+
+func (a *App) infer(ctx context.Context, c *Conversation, delta func(string) error, progress func(inferenceProgress) error) (result error) {
+	started := time.Now()
+	logger := requestLogger(ctx)
+	logger.DebugContext(ctx, "inference started")
+	messages := conversationMessages(c)
+	payload := a.inferencePayload(c, messages, c.Thinking)
+	a.logInferencePlan(ctx, payload, c.Thinking, len(messages))
+	var reader countedReader
+	var events, fragments, size, reasoningBytes int
+	var observedTokens, completionTokens, promptTokens *int
+	var prefillTotal, prefillProcessed int
+	var terminal, finishObserved, answer bool
+	finishReason, phase := "unknown", "prepare"
+	var firstEvent, firstOutput, lastSample time.Time
+	streamAttrs := func() []slog.Attr {
+		attrs := []slog.Attr{
+			slog.String("phase", phase), slog.Int64("duration_ms", elapsedMS(started)),
+			slog.Int("event_count", events), slog.Int64("stream_bytes", reader.bytes),
+			slog.Int("output_bytes", size), slog.Int("output_fragments", fragments),
+			slog.Int("reasoning_bytes", reasoningBytes),
+		}
+		if observedTokens != nil {
+			attrs = append(attrs, slog.Int("observed_tokens", *observedTokens))
+		}
+		if completionTokens != nil {
+			attrs = append(attrs, slog.Int("completion_tokens", *completionTokens))
+		}
+		if promptTokens != nil {
+			attrs = append(attrs, slog.Int("prompt_tokens", *promptTokens))
+		}
+		if prefillTotal > 0 {
+			attrs = append(attrs, slog.Int("prefill_total", prefillTotal), slog.Int("prefill_processed", prefillProcessed))
+		}
+		return attrs
+	}
+	defer func() {
+		attrs := append(streamAttrs(), slog.Bool("terminal_marker", terminal),
+			slog.Bool("finish_observed", finishObserved), slog.String("finish_reason", finishReason),
+			slog.Bool("first_event_observed", !firstEvent.IsZero()), slog.Bool("first_output_observed", !firstOutput.IsZero()))
+		if !firstEvent.IsZero() {
+			attrs = append(attrs, slog.Int64("first_event_ms", firstEvent.Sub(started).Milliseconds()))
+		}
+		if !firstOutput.IsZero() {
+			attrs = append(attrs, slog.Int64("first_output_ms", firstOutput.Sub(started).Milliseconds()))
+		}
+		if result != nil {
+			c := classifyError(result)
+			attrs = append(attrs, slog.String("error_kind", c.kind), slog.String("error_reason", c.reason), slog.String("result", "failed"))
+		} else {
+			attrs = append(attrs, slog.String("result", "success"))
+		}
+		logger.LogAttrs(ctx, slog.LevelDebug, "stream.terminated", attrs...)
+	}()
+	setPhase := func(next string) {
+		if phase != next {
+			phase = next
+			logger.DebugContext(ctx, "stream.phase_changed", "phase", phase, "duration_ms", elapsedMS(started))
+		}
+	}
 	b, err := json.Marshal(payload)
 	if err != nil {
-		return err
+		return diagnose("internal", "encode_payload", "prepare", err)
 	}
 	req, err := http.NewRequestWithContext(ctx, "POST", a.cfg.Endpoint, bytes.NewReader(b))
 	if err != nil {
-		return err
+		return diagnose("internal", "create_request", "prepare", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "text/event-stream")
 	a.authorizeInference(req)
+	setPhase("connect")
+	connectStarted := time.Now()
+	logger.DebugContext(ctx, "dependency.started", "dependency", "inference", "operation", "generate_reply", "payload_bytes", len(b), "timeout_ms", a.cfg.GenerationTimeout.Milliseconds())
 	resp, err := a.client.Do(req)
 	if err != nil {
-		return err
+		return diagnose("transport", "transport_error", "connect", err)
 	}
-	defer resp.Body.Close()
+	defer func() {
+		if err := resp.Body.Close(); err != nil {
+			logFailure(ctx, "close_response", diagnose("transport", "transport_error", "cleanup", err))
+		}
+	}()
+	media := diagnosticMediaType(resp.Header.Get("Content-Type"))
+	logger.DebugContext(ctx, "dependency.connected", "dependency", "inference", "operation", "generate_reply", "status_code", resp.StatusCode, "content_type", media, "duration_ms", elapsedMS(connectStarted))
 	if resp.StatusCode != 200 {
-		return &upstreamStatusError{status: resp.StatusCode}
+		return diagnose("upstream_http", "upstream_http_status", "response_headers", &upstreamStatusError{status: resp.StatusCode})
 	}
-	if !strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream") {
-		return errors.New("inference did not return SSE")
+	if media != "text/event-stream" {
+		return diagnose("upstream_protocol", "unexpected_content_type", "response_headers", nil)
 	}
+	reader.Reader = resp.Body
+	setPhase("consume_stream")
 	finished := false
-	answer := false
-	size := 0
 	var lastProgress inferenceProgress
 	var lastProgressAt time.Time
 	report := func(p inferenceProgress) error {
@@ -141,10 +248,22 @@ func (a *App) infer(ctx context.Context, c *Conversation, delta func(string) err
 		lastProgress, lastProgressAt = p, time.Now()
 		return progress(p)
 	}
-	err = consumeSSE(resp.Body, func(data string) error {
+	err = consumeSSE(&reader, func(data string) error {
+		events++
+		if firstEvent.IsZero() {
+			firstEvent = time.Now()
+			logger.DebugContext(ctx, "stream.first_event", "duration_ms", elapsedMS(started))
+		}
+		if !lastSample.IsZero() && time.Since(lastSample) >= 5*time.Second {
+			logger.LogAttrs(ctx, slog.LevelDebug, "stream.progress", streamAttrs()...)
+			lastSample = time.Now()
+		} else if lastSample.IsZero() {
+			lastSample = time.Now()
+		}
 		if data == "[DONE]" {
+			terminal = true
 			if !finished || !answer {
-				return errors.New("inference ended without a complete answer")
+				return diagnose("upstream_protocol", "incomplete_answer", "consume_stream", nil)
 			}
 			return errDone
 		}
@@ -155,8 +274,12 @@ func (a *App) infer(ctx context.Context, c *Conversation, delta func(string) err
 				Processed int `json:"processed"`
 			} `json:"prompt_progress"`
 			Timings struct {
-				Predicted int `json:"predicted_n"`
+				Predicted *int `json:"predicted_n"`
 			} `json:"timings"`
+			Usage *struct {
+				Completion *int `json:"completion_tokens"`
+				Prompt *int `json:"prompt_tokens"`
+			} `json:"usage"`
 			Choices []struct {
 				Delta struct {
 					Content   string `json:"content"`
@@ -166,12 +289,27 @@ func (a *App) infer(ctx context.Context, c *Conversation, delta func(string) err
 			} `json:"choices"`
 		}
 		if err := json.Unmarshal([]byte(data), &v); err != nil {
-			return err
+			return diagnose("upstream_protocol", "malformed_stream_event", "consume_stream", err)
 		}
 		if len(v.Error) > 0 && string(v.Error) != "null" {
-			return errors.New("upstream stream error")
+			return diagnose("upstream_error", "upstream_stream_error", "consume_stream", nil)
+		}
+		if v.Timings.Predicted != nil && *v.Timings.Predicted >= 0 {
+			observedTokens = v.Timings.Predicted
+		}
+		if v.Usage != nil {
+			if v.Usage.Completion != nil && *v.Usage.Completion >= 0 {
+				completionTokens = v.Usage.Completion
+			}
+			if v.Usage.Prompt != nil && *v.Usage.Prompt >= 0 {
+				promptTokens = v.Usage.Prompt
+			}
 		}
 		if p := v.PromptProgress; p != nil && p.Total > 0 && p.Processed >= 0 && p.Processed <= p.Total && lastProgress.Phase != "thinking" {
+			prefillTotal, prefillProcessed = p.Total, p.Processed
+			if !answer && phase != "thinking" {
+				setPhase("prefill")
+			}
 			percent := int(100 * float64(p.Processed) / float64(p.Total))
 			if lastProgress.Phase != "prefill" || percent >= lastProgress.Percent {
 				if err := report(inferenceProgress{Phase: "prefill", Percent: percent}); err != nil {
@@ -181,26 +319,48 @@ func (a *App) infer(ctx context.Context, c *Conversation, delta func(string) err
 		}
 		for _, choice := range v.Choices {
 			if choice.Delta.Reasoning != "" {
-				tokens := max(0, v.Timings.Predicted, lastProgress.Tokens)
+				reasoningBytes += len(choice.Delta.Reasoning)
+				if !answer {
+					setPhase("thinking")
+				}
+				tokens := lastProgress.Tokens
+				if observedTokens != nil {
+					tokens = max(tokens, *observedTokens)
+				}
 				if err := report(inferenceProgress{Phase: "thinking", Tokens: tokens}); err != nil {
 					return err
 				}
 			}
 			if choice.Finish != nil {
-				if *choice.Finish != "stop" {
-					return errors.New("inference truncated or failed")
+				finishObserved = true
+				finishReason = safeEnum("finish_reason", *choice.Finish)
+				if finishReason != "stop" {
+					switch finishReason {
+					case "length":
+						return diagnose("upstream_limit", "output_limit_reached", "consume_stream", nil)
+					case "content_filter":
+						return diagnose("upstream_error", "upstream_content_filter", "consume_stream", nil)
+					default:
+						return diagnose("upstream_protocol", "upstream_finish_reason", "consume_stream", nil)
+					}
 				}
 				finished = true
 			}
 			if text := choice.Delta.Content; text != "" {
 				if !utf8.ValidString(text) {
-					return errors.New("invalid UTF-8")
+					return diagnose("upstream_protocol", "invalid_utf8", "consume_stream", nil)
 				}
 				size += len(text)
 				if size > 1<<20 {
-					return errors.New("answer too large")
+					return diagnose("local_limit", "local_output_limit", "consume_stream", nil)
+				}
+				if !answer {
+					firstOutput = time.Now()
+					setPhase("answer")
+					logger.DebugContext(ctx, "stream.first_output", "duration_ms", elapsedMS(started))
 				}
 				answer = true
+				fragments++
 				if err := delta(text); err != nil {
 					return err
 				}
@@ -215,7 +375,7 @@ func (a *App) infer(ctx context.Context, c *Conversation, delta func(string) err
 	if err != nil {
 		return err
 	}
-	return errors.New("inference disconnected before DONE")
+	return diagnose("upstream_protocol", "missing_terminal_marker", "consume_stream", nil)
 }
 func (a *App) message(w http.ResponseWriter, r *http.Request, u string) {
 	var input struct {
@@ -236,13 +396,16 @@ func (a *App) message(w http.ResponseWriter, r *http.Request, u string) {
 		problem(w, 400, "Nachricht leer oder zu lang (maximal 16000 Bytes).")
 		return
 	}
+	logger := requestLogger(r.Context())
+	logger.DebugContext(r.Context(), "input.validated", "input_bytes", len(input.Content), "input_limit_bytes", 16000)
 	if !a.reserve(u) {
 		requestRejected(r, "generation_active")
 		problem(w, 409, "Eine Antwort läuft bereits.")
 		return
 	}
-	defer a.release(u)
-	c, err := a.store.Get(u, r.PathValue("id"))
+	logger.DebugContext(r.Context(), "generation.admitted", "accepted", true)
+	defer func() { a.release(u); logger.DebugContext(r.Context(), "generation.released") }()
+	c, err := a.loadConversation(r.Context(), u, r.PathValue("id"))
 	if err != nil {
 		a.storeError(w, r, err)
 		return
@@ -251,6 +414,7 @@ func (a *App) message(w http.ResponseWriter, r *http.Request, u string) {
 	for _, m := range c.Messages {
 		n += len(m.Content)
 	}
+	logger.DebugContext(r.Context(), "input.validated", "history_bytes", n, "history_limit_bytes", a.cfg.MaxHistory, "message_count", len(c.Messages))
 	if n > a.cfg.MaxHistory {
 		requestRejected(r, "history_too_large")
 		problem(w, 413, "Chat zu lang. Bitte einen neuen Chat starten.")
@@ -278,17 +442,22 @@ func (a *App) message(w http.ResponseWriter, r *http.Request, u string) {
 	}
 	c.Messages = append(c.Messages, Message{opaqueID(), "user", input.Content, "complete"}, Message{opaqueID(), "assistant", "", "pending"})
 	c.Updated = time.Now().UTC()
-	if err = a.store.Save(u, c); err != nil {
+	requestOutcome(r.Context(), "pending", "not_attempted", "")
+	if err = a.saveConversation(r.Context(), "save_submission", u, c); err != nil {
+		requestOutcome(r.Context(), "failed", "failed", "")
 		logFailure(r.Context(), "save_submission", err)
 		problem(w, 500, "Nachricht konnte nicht gespeichert werden.")
 		return
 	}
+	requestOutcome(r.Context(), "pending", "saved", "")
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("X-Accel-Buffering", "no")
 	ctx, cancel := context.WithTimeout(r.Context(), a.cfg.GenerationTimeout)
 	defer cancel()
 	reply := &c.Messages[len(c.Messages)-1]
+	generationStarted := time.Now()
 	if err = event(w, "start", map[string]string{"message_id": reply.ID}); err == nil {
+		logger.DebugContext(r.Context(), "response.event", "event", "start", "result", "success")
 		err = a.streamReply(ctx, c, reply, func(html string) error {
 			return event(w, "snapshot", map[string]string{"html": html})
 		}, func(p inferenceProgress) error {
@@ -304,19 +473,38 @@ func (a *App) message(w http.ResponseWriter, r *http.Request, u string) {
 			reply.Status = "partial"
 		}
 	}
-	c.Updated = time.Now().UTC()
-	if saveErr := a.store.Save(u, c); saveErr != nil {
-		logFailure(r.Context(), "save_reply", saveErr)
-		_ = event(w, "error", map[string]string{"error": "Antwort konnte nicht gespeichert werden. Bitte Chat neu laden."})
-		return
-	}
+	requestOutcome(r.Context(), reply.Status, "", "")
+	logger.DebugContext(r.Context(), "reply.state", "outcome", reply.Status, "output_bytes", len(reply.Content))
 	if err != nil {
-		logFailure(r.Context(), "generate_reply", err)
-		_ = event(w, "error", map[string]string{"error": "Antwort unterbrochen. Bitte erneut versuchen.", "status": reply.Status})
+		logFailureSince(r.Context(), "generate_reply", err, generationStarted)
+	}
+	c.Updated = time.Now().UTC()
+	if saveErr := a.saveConversation(r.Context(), "save_reply", u, c); saveErr != nil {
+		requestOutcome(r.Context(), "", "failed", "")
+		logFailure(r.Context(), "save_reply", saveErr)
+		a.deliverReplyError(w, r, map[string]string{"error": "Antwort konnte nicht gespeichert werden. Bitte Chat neu laden."})
 		return
 	}
-	requestLogger(r.Context()).DebugContext(r.Context(), "reply persisted")
-	if err := event(w, "done", map[string]string{"message_id": reply.ID}); err != nil {
-		logFailure(r.Context(), "complete_response", err)
+	requestOutcome(r.Context(), "", "saved", "")
+	logger.InfoContext(r.Context(), "reply persisted", "outcome", reply.Status, "output_bytes", len(reply.Content))
+	if err != nil {
+		a.deliverReplyError(w, r, map[string]string{"error": "Antwort unterbrochen. Bitte erneut versuchen.", "status": reply.Status})
+		return
 	}
+	if err := event(w, "done", map[string]string{"message_id": reply.ID}); err != nil {
+		requestOutcome(r.Context(), "", "", "failed")
+		logFailure(r.Context(), "complete_response", err)
+		return
+	}
+	requestOutcome(r.Context(), "", "", "complete")
+	logger.DebugContext(r.Context(), "response.event", "event", "done", "result", "success")
+}
+
+func (a *App) deliverReplyError(w http.ResponseWriter, r *http.Request, payload map[string]string) {
+	if err := event(w, "error", payload); err != nil {
+		logFailure(r.Context(), "deliver_error", err)
+		requestOutcome(r.Context(), "", "", "failed")
+		return
+	}
+	requestLogger(r.Context()).DebugContext(r.Context(), "response.event", "event", "error", "result", "success")
 }

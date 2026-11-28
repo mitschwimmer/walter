@@ -47,7 +47,18 @@ func renderConversation(c *Conversation) (conversationHTML, error) {
 // The reader owns inference; this goroutine owns reply content and all writes.
 // A bounded handoff and cancellation keep slow/disconnected clients from
 // leaving a reader behind. The ticker also flushes text when upstream pauses.
-func (a *App) streamReply(ctx context.Context, c *Conversation, reply *Message, snapshot func(string) error, progress func(inferenceProgress) error) error {
+func (a *App) streamReply(ctx context.Context, c *Conversation, reply *Message, snapshot func(string) error, progress func(inferenceProgress) error) (outErr error) {
+	started := time.Now()
+	logger := requestLogger(ctx)
+	var renderTime time.Duration
+	var snapshots, progressEvents, renderCount int
+	defer func() {
+		result := "success"
+		if outErr != nil {
+			result = "failed"
+		}
+		logger.DebugContext(ctx, "render.completed", "operation", "render_markdown", "duration_ms", elapsedMS(started), "render_ms", renderTime.Milliseconds(), "render_count", renderCount, "snapshots", snapshots, "progress_events", progressEvents, "output_bytes", len(reply.Content), "result", result)
+	}()
 	ctx, cancel := context.WithCancel(ctx)
 	chunks := make(chan string)
 	statuses := make(chan inferenceProgress)
@@ -81,22 +92,33 @@ func (a *App) streamReply(ctx context.Context, c *Conversation, reply *Message, 
 		if !dirty {
 			return nil
 		}
+		renderStarted := time.Now()
 		html, err := renderMarkdown(reply.Content)
+		renderTime += time.Since(renderStarted)
+		renderCount++
 		if err != nil {
-			return err
+			return diagnose("rendering", "render_failed", "render", err)
 		}
 		dirty = false
-		return snapshot(html)
+		if err := snapshot(html); err != nil {
+			return err
+		}
+		snapshots++
+		return nil
 	}
 	first := true
 	for {
 		select {
 		case text, ok := <-chunks:
 			if !ok {
+				inferenceErr := <-result
 				if err := flush(); err != nil {
+					if inferenceErr != nil {
+						logFailure(ctx, "generate_reply", inferenceErr)
+					}
 					return err
 				}
-				return <-result
+				return inferenceErr
 			}
 			reply.Content += text
 			dirty = true
@@ -111,6 +133,7 @@ func (a *App) streamReply(ctx context.Context, c *Conversation, reply *Message, 
 				if err := progress(p); err != nil {
 					return err
 				}
+				progressEvents++
 			}
 		case <-ticker.C:
 			if err := flush(); err != nil {
