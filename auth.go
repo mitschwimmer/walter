@@ -73,6 +73,7 @@ func authRejected(r *http.Request, reason string) {
 
 func (a *Auth) login(w http.ResponseWriter, r *http.Request) {
 	if a.session(r) != nil {
+		requestLogger(r.Context()).DebugContext(r.Context(), "auth.completed", "authenticated", true)
 		http.Redirect(w, r, "/", http.StatusSeeOther)
 		return
 	}
@@ -86,7 +87,9 @@ func (a *Auth) login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.flows[hashToken(state)] = loginFlow{nonce, verifier, time.Now().Add(10 * time.Minute)}
+	flowCount := len(a.flows)
 	a.mu.Unlock()
+	requestLogger(r.Context()).DebugContext(r.Context(), "auth.completed", "flow_count", flowCount, "result", "success")
 	cookie(w, "__Host-walter-login", state, 600)
 	http.Redirect(w, r, a.oauth.AuthCodeURL(state, oidc.Nonce(nonce), oauth2.S256ChallengeOption(verifier)), http.StatusSeeOther)
 }
@@ -113,28 +116,36 @@ func (a *Auth) callback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := context.WithValue(r.Context(), oauth2.HTTPClient, a.ctx.Value(oauth2.HTTPClient))
+	logger := requestLogger(ctx)
+	logger.DebugContext(ctx, "auth.completed", "phase", "auth", "result", "success")
+	started := time.Now()
+	logger.DebugContext(ctx, "dependency.started", "dependency", "oidc", "operation", "exchange_oidc_code")
 	t, err := a.oauth.Exchange(ctx, r.URL.Query().Get("code"), oauth2.VerifierOption(flow.Verifier))
 	if err != nil {
-		logFailure(ctx, "exchange_oidc_code", err)
+		logFailureSince(ctx, "exchange_oidc_code", err, started)
 		authRejected(r, "token_exchange_failed")
 		problem(w, 401, "Anmeldung fehlgeschlagen.")
 		return
 	}
+	logger.DebugContext(ctx, "dependency.completed", "dependency", "oidc", "operation", "exchange_oidc_code", "result", "success", "duration_ms", elapsedMS(started))
 	raw, ok := t.Extra("id_token").(string)
 	if !ok {
 		authRejected(r, "identity_missing")
 		problem(w, 401, "Identität fehlt.")
 		return
 	}
+	started = time.Now()
+	logger.DebugContext(ctx, "dependency.started", "dependency", "oidc", "operation", "verify_oidc_identity")
 	id, err := a.verifier.Verify(ctx, raw)
 	if err != nil || id.Subject == "" || subtle.ConstantTimeCompare([]byte(id.Nonce), []byte(flow.Nonce)) != 1 {
 		if err != nil {
-			logFailure(ctx, "verify_oidc_identity", err)
+			logFailureSince(ctx, "verify_oidc_identity", diagnose("oidc", "invalid_oidc_identity", "verify", err), started)
 		}
 		authRejected(r, "identity_invalid")
 		problem(w, 401, "Identität ungültig.")
 		return
 	}
+	logger.DebugContext(ctx, "dependency.completed", "dependency", "oidc", "operation", "verify_oidc_identity", "result", "success", "duration_ms", elapsedMS(started))
 	var claims struct {
 		Groups []string `json:"groups"`
 	}
@@ -148,6 +159,7 @@ func (a *Auth) callback(w http.ResponseWriter, r *http.Request) {
 		problem(w, 403, "Kein Zugriff.")
 		return
 	}
+	logger.DebugContext(ctx, "auth.completed", "authenticated", true, "authorized", true, "group_count", len(claims.Groups))
 	// The ID token is verified at login; its expiry is not the lifetime of
 	// Walter's independently managed application session.
 	expires := time.Now().Add(a.cfg.SessionTTL)
@@ -164,7 +176,9 @@ func (a *Auth) callback(w http.ResponseWriter, r *http.Request) {
 		delete(a.sessions, hashToken(old.Value))
 	}
 	a.sessions[hashToken(value)] = Session{userKey(id.Issuer, id.Subject), token(), expires}
+	sessionCount := len(a.sessions)
 	a.mu.Unlock()
+	logger.InfoContext(ctx, "auth.completed", "session_count", sessionCount, "result", "success")
 	cookie(w, "__Host-walter-session", value, int(time.Until(expires).Seconds()))
 	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
@@ -208,10 +222,13 @@ func (a *Auth) logout(w http.ResponseWriter, r *http.Request) {
 		problem(w, 403, "Ungültige Sitzung.")
 		return
 	}
+	requestLogger(r.Context()).DebugContext(r.Context(), "auth.completed", "authenticated", true, "csrf_valid", true)
 	c, _ := r.Cookie("__Host-walter-session")
 	a.mu.Lock()
 	delete(a.sessions, hashToken(c.Value))
+	sessionCount := len(a.sessions)
 	a.mu.Unlock()
+	requestLogger(r.Context()).InfoContext(r.Context(), "auth.completed", "session_count", sessionCount, "result", "success")
 	cookie(w, "__Host-walter-session", "", -1)
 	w.WriteHeader(204)
 }

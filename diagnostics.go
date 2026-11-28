@@ -25,6 +25,7 @@ var diagnosticNumericKeys = strings.Fields("status_code errno request_bytes resp
 var diagnosticBoolKeys = strings.Fields("timeout authenticated authorized csrf_valid origin_valid available accepted fallback terminal_marker finish_observed first_output_observed first_event_observed headers_committed enable_thinking preserve_thinking count_known capacity_known write_ok flush_ok durable")
 
 var diagnosticEnums = map[string][]string{
+	"operation_reason": strings.Fields("storage_read storage_decode storage_encode storage_mkdir storage_create storage_chmod storage_write storage_sync storage_close storage_rename storage_dir_sync storage_remove storage_cleanup write_failed flush_failed response_encoding invalid_configuration invalid_oidc_identity transport_error"),
 	"operation": strings.Fields("load_configuration discover_oidc_provider recover_conversations listen_http shutdown_http list_conversations create_conversation access_conversation render_conversation save_submission save_reply generate_reply complete_response recover_request exchange_oidc_code verify_oidc_identity context_capacity count_input get_conversation delete_conversation load_conversation save_conversation list_conversation recover_conversation render_markdown deliver_start deliver_snapshot deliver_progress deliver_error deliver_done close_response cleanup_storage test_request"),
 	"error_kind": strings.Fields("internal unknown cancelled deadline_exceeded permission_denied not_found disk_full transport upstream_http upstream_protocol upstream_limit upstream_error local_limit validation persistence rendering downstream oidc configuration"),
 	"error_reason": strings.Fields("unknown cancelled deadline_exceeded permission_denied not_found disk_full connection_refused connection_reset broken_pipe short_write unexpected_eof transport_error timeout upstream_http_status oidc_http_status malformed_json malformed_stream_event missing_terminal_marker incomplete_sse_frame sse_event_too_large sse_read_failed unexpected_content_type incomplete_answer output_limit_reached upstream_content_filter upstream_finish_reason upstream_stream_error invalid_utf8 local_output_limit encode_payload create_request invalid_capacity invalid_token_count metadata_endpoint_unavailable invalid_stored_id invalid_id storage_read storage_decode storage_encode storage_mkdir storage_create storage_chmod storage_write storage_sync storage_close storage_rename storage_dir_sync storage_remove storage_cleanup render_failed write_failed flush_failed deadline_setup_failed response_encoding invalid_configuration invalid_oidc_identity"),
@@ -136,6 +137,10 @@ func logFailureSince(ctx context.Context, operation string, err error, started t
 	markRequestFailure(ctx, "application_error")
 	c := classifyError(err)
 	attrs := []slog.Attr{slog.String("operation", safeEnum("operation", operation)), slog.String("error_kind", c.kind), slog.String("error_reason", c.reason)}
+	var detail *diagnosticError
+	if errors.As(err, &detail) && knownDiagnosticValue("operation_reason", detail.reason) {
+		attrs = append(attrs, slog.String("operation_reason", detail.reason))
+	}
 	if c.phase != "" {
 		attrs = append(attrs, slog.String("phase", c.phase))
 	}

@@ -44,7 +44,7 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.WriteHeader(status)
 	if err := json.NewEncoder(w).Encode(v); err != nil {
 		if response, ok := w.(*recordedResponse); ok {
-			response.recorder.fail("response_encoding")
+			response.recorder.responseFailed("response_encoding", diagnose("downstream", "response_encoding", "write", err))
 		}
 	}
 }
@@ -56,6 +56,7 @@ func requestRejected(r *http.Request, reason string) {
 }
 
 func decode(w http.ResponseWriter, r *http.Request, v any) bool {
+	started := time.Now()
 	r.Body = http.MaxBytesReader(w, r.Body, 65536)
 	d := json.NewDecoder(r.Body)
 	d.DisallowUnknownFields()
@@ -64,6 +65,7 @@ func decode(w http.ResponseWriter, r *http.Request, v any) bool {
 		problem(w, 400, "Ungültige Anfrage.")
 		return false
 	}
+	requestLogger(r.Context()).DebugContext(r.Context(), "input.validated", "request_bytes", r.ContentLength, "body_limit_bytes", 65536, "duration_ms", elapsedMS(started))
 	return true
 }
 func (a *App) routes() http.Handler {
@@ -82,6 +84,7 @@ func (a *App) routes() http.Handler {
 			problem(w, 401, "Bitte anmelden.")
 			return
 		}
+		requestLogger(r.Context()).DebugContext(r.Context(), "auth.completed", "authenticated", true)
 		writeJSON(w, 200, map[string]string{"csrf": s.CSRF})
 	})
 	mux.HandleFunc("GET /api/conversations", a.api(a.list))
@@ -106,6 +109,9 @@ func (a *App) routes() http.Handler {
 			problem(w, 403, "Ungültiger Ursprung.")
 			return
 		}
+		if r.Method != "GET" && r.Method != "HEAD" {
+			requestLogger(r.Context()).DebugContext(r.Context(), "auth.completed", "origin_valid", true)
+		}
 		mux.ServeHTTP(w, r)
 	}), slog.Default().Handler())
 }
@@ -122,16 +128,24 @@ func (a *App) api(next func(http.ResponseWriter, *http.Request, string)) http.Ha
 			problem(w, 403, "Ungültige Sitzung.")
 			return
 		}
+		requestLogger(r.Context()).DebugContext(r.Context(), "auth.completed", "authenticated", true, "authorized", true)
+		if r.Method != "GET" {
+			requestLogger(r.Context()).DebugContext(r.Context(), "auth.completed", "csrf_valid", true)
+		}
 		next(w, r, s.User)
 	}
 }
 func (a *App) list(w http.ResponseWriter, r *http.Request, u string) {
+	started := time.Now()
+	storageStarted(r.Context(), "list_conversations", 0)
 	cs, err := a.store.List(u)
+	storageCompleted(r.Context(), "list_conversations", started, len(cs), err)
 	if err != nil {
 		logFailure(r.Context(), "list_conversations", err)
 		problem(w, 500, "Chats konnten nicht geladen werden.")
 		return
 	}
+	requestOutcome(r.Context(), "complete", "", "")
 	writeJSON(w, 200, cs)
 }
 func (a *App) create(w http.ResponseWriter, r *http.Request, u string) {
@@ -150,26 +164,32 @@ func (a *App) create(w http.ResponseWriter, r *http.Request, u string) {
 	}
 	now := time.Now().UTC()
 	c := &Conversation{ID: opaqueID(), Title: "Neue Frage", Thinking: v.Thinking, Model: a.cfg.Model, Created: now, Updated: now, Messages: []Message{}}
-	if err := a.store.Save(u, c); err != nil {
+	requestLogger(r.Context()).DebugContext(r.Context(), "input.validated", "mode", v.Thinking)
+	if err := a.saveConversation(r.Context(), "create_conversation", u, c); err != nil {
+		requestOutcome(r.Context(), "failed", "failed", "")
 		logFailure(r.Context(), "create_conversation", err)
 		problem(w, 500, "Chat konnte nicht gespeichert werden.")
 		return
 	}
+	requestOutcome(r.Context(), "complete", "saved", "")
 	writeJSON(w, 201, c)
 }
 func (a *App) get(w http.ResponseWriter, r *http.Request, u string) {
-	c, err := a.store.Get(u, r.PathValue("id"))
+	c, err := a.loadConversation(r.Context(), u, r.PathValue("id"))
 	if err != nil {
 		a.storeError(w, r, err)
 		return
 	}
+	started := time.Now()
 	view, err := renderConversation(c)
 	if err != nil {
-		logFailure(r.Context(), "render_conversation", err)
+		logFailureSince(r.Context(), "render_conversation", diagnose("rendering", "render_failed", "render", err), started)
 		problem(w, 500, "Chat konnte nicht dargestellt werden.")
 		return
 	}
+	requestLogger(r.Context()).DebugContext(r.Context(), "render.completed", "operation", "render_conversation", "message_count", len(c.Messages), "duration_ms", elapsedMS(started), "result", "success")
 	view.Context = a.conversationContext(r.Context(), c)
+	requestOutcome(r.Context(), "complete", "", "")
 	writeJSON(w, 200, view)
 }
 func (a *App) remove(w http.ResponseWriter, r *http.Request, u string) {
@@ -178,11 +198,17 @@ func (a *App) remove(w http.ResponseWriter, r *http.Request, u string) {
 		problem(w, 409, "Bitte zuerst die laufende Antwort stoppen.")
 		return
 	}
+	requestLogger(r.Context()).DebugContext(r.Context(), "generation.admitted", "accepted", true)
 	defer a.release(u)
-	if err := a.store.Delete(u, r.PathValue("id")); err != nil {
+	started := time.Now()
+	storageStarted(r.Context(), "delete_conversation", 1)
+	err := a.store.Delete(u, r.PathValue("id"))
+	storageCompleted(r.Context(), "delete_conversation", started, 1, err)
+	if err != nil {
 		a.storeError(w, r, err)
 		return
 	}
+	requestOutcome(r.Context(), "complete", "saved", "")
 	w.WriteHeader(204)
 }
 func (a *App) storeError(w http.ResponseWriter, r *http.Request, err error) {
@@ -200,27 +226,41 @@ func main() {
 	}
 }
 func run() error {
+	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stderr, nil)))
+	slog.Info("service.starting", "build", buildRevision())
+	started := time.Now()
 	cfg, err := config()
 	if err != nil {
-		logFailure(context.Background(), "load_configuration", err)
+		logFailureSince(context.Background(), "load_configuration", diagnose("configuration", "invalid_configuration", "startup", err), started)
 		return err
 	}
+	slog.Info("configuration.validated", "backend", cfg.Backend, "generation_timeout_ms", cfg.GenerationTimeout.Milliseconds(), "history_limit_bytes", cfg.MaxHistory, "duration_ms", elapsedMS(started))
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	started = time.Now()
 	auth, err := newAuth(cfg)
 	if err != nil {
-		logFailure(ctx, "discover_oidc_provider", err)
+		logFailureSince(ctx, "discover_oidc_provider", err, started)
 		return err
 	}
+	slog.Info("oidc.discovery_completed", "duration_ms", elapsedMS(started))
 	store := &Store{root: cfg.DataDir}
+	started = time.Now()
 	if err = store.Recover(); err != nil {
-		logFailure(ctx, "recover_conversations", err)
+		logFailureSince(ctx, "recover_conversations", err, started)
 		return err
 	}
+	slog.Info("storage.recovery_completed", "duration_ms", elapsedMS(started))
 	a := &App{cfg: cfg, store: store, auth: auth, client: inferenceClient(cfg.GenerationTimeout), active: map[string]bool{}}
 	srv := &http.Server{Addr: cfg.Listen, Handler: a.routes(), ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16384, BaseContext: func(_ net.Listener) context.Context { return ctx }}
+	listener, err := net.Listen("tcp", cfg.Listen)
+	if err != nil {
+		logFailure(ctx, "listen_http", err)
+		return err
+	}
+	slog.Info("service.listening", "build", buildRevision())
 	done := make(chan error, 1)
-	go func() { done <- srv.ListenAndServe() }()
+	go func() { done <- srv.Serve(listener) }()
 	select {
 	case err = <-done:
 		if errors.Is(err, http.ErrServerClosed) {
@@ -229,12 +269,15 @@ func run() error {
 		logFailure(ctx, "listen_http", err)
 		return err
 	case <-ctx.Done():
+		started := time.Now()
+		slog.Info("service.shutdown_started")
 		shutdown, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 		if err := srv.Shutdown(shutdown); err != nil {
-			logFailure(shutdown, "shutdown_http", err)
+			logFailureSince(shutdown, "shutdown_http", err, started)
 			return err
 		}
+		slog.Info("service.shutdown_completed", "duration_ms", elapsedMS(started))
 		return nil
 	}
 }
