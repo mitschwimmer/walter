@@ -5,6 +5,12 @@ let csrf, authenticated = false, current = null, controller = null;
 let routeVersion = 0, activeHash = '', recovering = false;
 let deleteTarget = null;
 let siteBuild = '';
+const replyErrorCodes = new Set([
+  'reply_failed', 'reply_save_failed', 'reply_timeout', 'reply_cancelled', 'reply_render_failed',
+  'reply_delivery_failed', 'output_limit_reached', 'local_output_limit', 'upstream_content_filter',
+  'upstream_rejected', 'upstream_unavailable', 'upstream_stream_error', 'upstream_connection_failed',
+  'upstream_protocol',
+]);
 
 class WalterError extends Error {
   constructor(code, message, response = null) {
@@ -391,9 +397,11 @@ $('composer').onsubmit = async e => {
         else if (data.phase === 'thinking') status.textContent = data.tokens > 0 ? `Denkt nach … · ${data.tokens} Tokens erzeugt` : 'Denkt nach …';
       }
       else if (name === 'error') {
-        // Keep the controlled server message, in particular a final-save failure.
+        // Only accept Walter's correlated response and a known diagnostic code.
+        // Old servers without a code still provide their controlled message.
         const failure = new WalterError('reply_failed', 'Walter konnte seine Antwort nicht beenden. Bitte öffne das Gespräch erneut.', response);
-        if (failure.requestID && typeof data?.error === 'string') failure.message = data.error;
+        if (failure.requestID && replyErrorCodes.has(data?.code)) failure.code = data.code;
+        if (failure.requestID && (data?.code === undefined || replyErrorCodes.has(data.code)) && typeof data?.error === 'string') failure.message = data.error;
         throw failure;
       }
       else if (name === 'done') complete = true;

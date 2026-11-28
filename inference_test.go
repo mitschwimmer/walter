@@ -100,6 +100,9 @@ func TestInference(t *testing.T) {
 			if (err == nil) != tc.ok {
 				t.Fatal(err)
 			}
+			if tc.name == "truncated" && output != "Halb" {
+				t.Fatal("lost content from final length chunk", output)
+			}
 			if strings.Contains(output, "hidden") {
 				t.Fatal("reasoning leaked")
 			}
@@ -297,7 +300,7 @@ func TestSaveFailureNeverEmitsDone(t *testing.T) {
 	defer upstream.Close()
 	a.cfg.Endpoint = upstream.URL
 	w := request(a, "POST", "/api/conversations/"+c.ID+"/messages", `{"content":"Hi"}`, "a")
-	if strings.Contains(w.Body.String(), "event: done") || !strings.Contains(w.Body.String(), "event: error") {
+	if strings.Contains(w.Body.String(), "event: done") || !strings.Contains(w.Body.String(), "event: error") || !strings.Contains(w.Body.String(), "\"code\":\"reply_save_failed\"") {
 		t.Fatal(w.Body.String())
 	}
 }
@@ -382,5 +385,66 @@ func TestSSEEventBudget(t *testing.T) {
 				t.Fatalf("events=%d, error=%v", events, err)
 			}
 		})
+	}
+}
+
+func TestLengthFailurePersistsFinalChunk(t *testing.T) {
+	for _, tc := range []struct {
+		name, body, status, content string
+	}{
+		{"partial", "data: {\"choices\":[{\"delta\":{\"content\":\"Halb\"},\"finish_reason\":\"length\"}]}\n\n", "partial", "Halb"},
+		{"empty", "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"private\"},\"finish_reason\":\"length\"}]}\n\n", "failed", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := testApp(t)
+			a.cfg.Backend = "openai"
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				io.WriteString(w, tc.body)
+			}))
+			defer upstream.Close()
+			a.cfg.Endpoint = upstream.URL
+			c := fixture()
+			if err := a.store.Save("a", c); err != nil {
+				t.Fatal(err)
+			}
+			w := request(a, "POST", "/api/conversations/"+c.ID+"/messages", "{\"content\":\"Hi\"}", "a")
+			if w.Code != 200 || !strings.Contains(w.Body.String(), "\"code\":\"output_limit_reached\"") ||
+				strings.Contains(w.Body.String(), "event: done") || strings.Contains(w.Body.String(), "private") {
+				t.Fatal(w.Code, w.Body.String())
+			}
+			saved, err := a.store.Get("a", c.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			reply := saved.Messages[len(saved.Messages)-1]
+			if reply.Status != tc.status || reply.Content != tc.content {
+				t.Fatal(reply)
+			}
+			if got := strings.Contains(w.Body.String(), "Die bisherige Antwort wurde gespeichert."); got != (tc.status == "partial") {
+				t.Fatal("incorrect persistence message", w.Body.String())
+			}
+		})
+	}
+}
+
+func TestReplyErrorMessages(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		code string
+	}{
+		{context.DeadlineExceeded, "reply_timeout"},
+		{diagnose("upstream_protocol", "malformed_stream_event", "consume_stream", nil), "upstream_protocol"},
+		{diagnose("upstream_error", "upstream_content_filter", "consume_stream", nil), "upstream_content_filter"},
+		{diagnose("upstream_http", "upstream_http_status", "response_headers", &upstreamStatusError{status: 400}), "upstream_rejected"},
+		{diagnose("upstream_http", "upstream_http_status", "response_headers", &upstreamStatusError{status: 503}), "upstream_unavailable"},
+		{diagnose("rendering", "render_failed", "render", nil), "reply_render_failed"},
+		{diagnose("downstream", "write_failed", "write", io.ErrClosedPipe), "reply_delivery_failed"},
+		{diagnose("internal", "unknown", "prepare", nil), "reply_failed"},
+	} {
+		got := replyErrorPayload(tc.err, "partial")
+		if got["code"] != tc.code || !strings.Contains(got["error"], "Die bisherige Antwort wurde gespeichert.") {
+			t.Fatal(got)
+		}
 	}
 }

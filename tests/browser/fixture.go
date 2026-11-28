@@ -36,7 +36,7 @@ type conversation struct {
 
 func fixtureServer(name, webRoot string) (*httptest.Server, error) {
 	switch name {
-	case "empty-chat", "streaming-reply", "history-with-conversations", "completed-reply", "interrupted-reply":
+	case "empty-chat", "streaming-reply", "history-with-conversations", "completed-reply", "interrupted-reply", "limited-reply":
 	default:
 		return nil, fmt.Errorf("unknown fixture %q", name)
 	}
@@ -63,6 +63,10 @@ func fixtureServer(name, webRoot string) (*httptest.Server, error) {
 		map[string]string{"role": "user", "content": "Was ist Marmelade?", "status": "complete"},
 		map[string]string{"role": "assistant", "content": "Marmelade ist ein süßer Aufstrich.", "html": "<p>Marmelade ist ein süßer Aufstrich.</p>", "status": "cancelled"},
 	}
+	isInterrupted := name == "interrupted-reply" || name == "limited-reply"
+	if name == "limited-reply" {
+		interrupted.Messages[1].(map[string]string)["status"] = "partial"
+	}
 	var created atomic.Bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
@@ -74,7 +78,7 @@ func fixtureServer(name, webRoot string) (*httptest.Server, error) {
 		}
 		switch {
 		case r.URL.Path == "/api/site":
-			if name == "interrupted-reply" {
+			if isInterrupted {
 				respond(http.StatusOK, map[string]string{"revision": "10d95b1"})
 			} else {
 				respond(http.StatusOK, map[string]string{})
@@ -95,10 +99,10 @@ func fixtureServer(name, webRoot string) (*httptest.Server, error) {
 		case r.URL.Path == "/api/conversations/"+completed.ID && r.Method == http.MethodGet && name == "completed-reply":
 			respond(http.StatusOK, completed)
 			return
-		case r.URL.Path == "/api/conversations/"+sample.ID && r.Method == http.MethodGet && name == "interrupted-reply" && created.Load():
+		case r.URL.Path == "/api/conversations/"+sample.ID && r.Method == http.MethodGet && isInterrupted && created.Load():
 			respond(http.StatusOK, interrupted)
 			return
-		case r.URL.Path == "/api/conversations" && r.Method == http.MethodPost && (name == "streaming-reply" || name == "interrupted-reply"):
+		case r.URL.Path == "/api/conversations" && r.Method == http.MethodPost && (name == "streaming-reply" || isInterrupted):
 			if r.Header.Get("X-CSRF-Token") != "scenario-token" {
 				respond(http.StatusForbidden, map[string]string{"error": "CSRF token missing"})
 				return
@@ -111,7 +115,7 @@ func fixtureServer(name, webRoot string) (*httptest.Server, error) {
 			created.Store(true)
 			respond(http.StatusCreated, sample)
 			return
-		case r.URL.Path == "/api/conversations/"+sample.ID+"/messages" && r.Method == http.MethodPost && (name == "streaming-reply" || name == "interrupted-reply") && created.Load():
+		case r.URL.Path == "/api/conversations/"+sample.ID+"/messages" && r.Method == http.MethodPost && (name == "streaming-reply" || isInterrupted) && created.Load():
 			if r.Header.Get("X-CSRF-Token") != "scenario-token" {
 				respond(http.StatusForbidden, map[string]string{"error": "CSRF token missing"})
 				return
@@ -122,9 +126,14 @@ func fixtureServer(name, webRoot string) (*httptest.Server, error) {
 				return
 			}
 			w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
-			if name == "interrupted-reply" {
+			if isInterrupted {
 				w.Header().Set("X-Walter-Request-ID", "00000000000000000000000000000042")
 				w.Header().Set("X-Walter-Build", "10d95b1")
+				if name == "limited-reply" {
+					_, _ = io.WriteString(w, "event: start\ndata: {}\n\nevent: snapshot\ndata: {\"html\":\"<p>Marmelade ist ein süßer Aufstrich.</p>\"}\n\nevent: error\ndata: {\"code\":\"output_limit_reached\",\"status\":\"partial\",\"error\":\"Das Tokenbudget für diese Antwort wurde ausgeschöpft. Die bisherige Antwort wurde gespeichert.\"}\n\n")
+					_ = http.NewResponseController(w).Flush()
+					return
+				}
 				// Return fewer bytes than promised, as with a broken HTTP stream.
 				w.Header().Set("Content-Length", "4096")
 				_, _ = io.WriteString(w, "event: start\ndata: {}\n\nevent: snapshot\ndata: {\"html\":\"<p>Marmelade ist ein süßer Aufstrich.</p>\"}\n\n")

@@ -57,7 +57,7 @@ func (a *App) logInferencePlan(ctx context.Context, payload map[string]any, mode
 		slog.Int("message_count", messages), slog.Int64("generation_timeout_ms", a.cfg.GenerationTimeout.Milliseconds()),
 		slog.Int("output_limit_bytes", 1<<20), slog.Int("event_limit_bytes", maxSSEEventBytes),
 	}
-	for _, key := range []string{"max_tokens", "temperature", "top_p", "top_k", "min_p", "presence_penalty", "repeat_penalty"} {
+	for _, key := range []string{"max_tokens", "reasoning_budget_tokens", "temperature", "top_p", "top_k", "min_p", "presence_penalty", "repeat_penalty"} {
 		switch v := payload[key].(type) {
 		case int:
 			attrs = append(attrs, slog.Int(key, v))
