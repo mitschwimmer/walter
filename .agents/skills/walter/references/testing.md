@@ -17,7 +17,7 @@ Install Chromium through `nix develop` or system packages. Set `WALTER_BROWSER_E
 
 ## Named scenarios and main-based PR reviews
 
-Scenario definitions live in `tests/scenarios/<area>.<capability>.<case>.json`. Their executable fixture is `tests/browser/fixture.go`, with assertions and checkpoint capture in `tests/browser/main.go`. Existing IDs include `chat.start.empty`, `chat.reply.streaming#waiting`, `chat.reply.completed#ready`, and `chat.history.populated`. The shared library validates the contracts and creates real Chromium screenshots in desktop (1071×1579), mobile (390×844), light and dark variants. The resulting `manifest.json` includes revision, browser version, environment and per-scenario fixture/assertion fingerprints. Captures are not committed as PNG goldens. The completed-answer scenario reopens a synthetic conversation with a heading, table and code block. Existing scenario IDs and viewport sizes stay stable; changes to the shared fixture/assertion contract may classify earlier captures as contract-changed rather than pixel differences.
+Scenario definitions live in `tests/scenarios/<area>.<capability>.<case>.json`. Their executable fixture is `tests/browser/fixture.go`, with assertions and checkpoint capture in `tests/browser/main.go`. Existing IDs include `chat.start.empty`, `chat.reply.streaming#waiting`, `chat.reply.interrupted#error`, `chat.reply.completed#ready`, and `chat.history.populated`. The shared library validates the contracts and creates real Chromium screenshots in desktop (1071×1579), mobile (390×844), light and dark variants. The resulting `manifest.json` includes revision, browser version, environment and per-scenario fixture/assertion fingerprints. Captures are not committed as PNG goldens. The completed-answer scenario reopens a synthetic conversation with a heading, table and code block. Existing scenario IDs and viewport sizes stay stable; changes to the shared fixture/assertion contract may classify earlier captures as contract-changed rather than pixel differences.
 
 The manual Tekton CI path runs the Go/browser checks and the same visual runner against the exact candidate SHA and explicit `main` baseline SHA (the PR base for main-targeted changes, a pinned main revision otherwise). The operator retrieves the manifest, changed-only HTML report, PNG differences, JSON summary and captures from the CI installation. Pixel differences are review information, not a failed assertion; missing captures, browser assertions and a failed identical-image self-comparison fail CI. Evidence must refer to the exact candidate and base revisions; do not claim a green GitHub status check or upload sensitive review artifacts to public GitHub.
 
@@ -37,7 +37,19 @@ Go builds derive the revision from VCS metadata; ko and Nix embed it with `-X ma
 
 ## Manual CI and separate native Nix validation
 
-Submit the exact candidate and baseline commits through the operator's external Tekton installation. A successful run must include module verification, Go tests, vet, race detection, static build, real Chromium UI/SSE tests, browser-module vet and visual captures/self-comparison. Release runs repeat those checks for the reviewed ref and return the source SHA and immutable image digest. GitHub no longer runs CI; keep the evidence with the reviewed change.
+Submit the exact candidate and baseline commits through the operator's external Tekton installation (see [operator entry points](operations.md#installing-walter-as-an-oci-container)). A successful run must include module verification, Go tests, vet, race detection, static build, real Chromium UI/SSE tests, browser-module vet and visual captures/self-comparison. Release runs repeat those checks for the reviewed ref and return the source SHA and immutable image digest. GitHub no longer runs CI; keep the evidence with the reviewed change.
+
+### Application-owned CI checks
+
+`bash ci/check.sh go` runs the existing module, unit, vet, race and static-build checks. `bash ci/check.sh browser` runs the existing Chromium tests, vet, candidate/baseline captures and identical-image self-comparison. These are the two required check modes. The external runner checks out the selected commit, invokes the script from that commit (not from main or the CI configuration), and treats nonzero exit status as failure. It provides the pinned Go/Chromium/GCC/git/jq toolchain, temporary HOME, trust-domain-local Go caches, UTC locale and a Kata-isolated execution environment. The browser mode requires:
+
+- `CI_REVISION` and `CI_BASELINE`: the exact full lowercase commit SHAs.
+- `CI_BASE_ROOT`: a separate checkout at the exact baseline SHA.
+- `CI_ARTIFACTS`: a directory reserved for synthetic artifacts of the current run.
+
+The browser mode deliberately uses Chromium without its own sandbox **only inside the documented Kata CI environment**. Use the normal Go browser commands above for local testing. The runner owns artifact retention and publication; this script receives no registry, Kubernetes or Git-write credentials. It must not publish images, change deployment state or rely on credentials. Keep the existing visual scenario IDs and assertions unchanged when modifying the CI entry point.
+
+The migration to this entry point is coordinated with the GitOps repository: old CI definitions remain usable while this script is introduced. Once GitOps invokes it, both release branches must contain it; historical commits without the script fail closed rather than silently skipping checks.
 
 The native Nix package remains independent of the fast CI path. In a clean checkout run:
 
