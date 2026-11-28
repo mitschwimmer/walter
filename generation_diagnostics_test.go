@@ -45,8 +45,12 @@ func TestGenerationFailureReports(t *testing.T) {
 				io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"SECRET\"}}]}\n\n")
 				if tc.storageFails {
 					dir := a.store.dir("a")
-					if err := os.RemoveAll(dir); err != nil { t.Error(err) }
-					if err := os.WriteFile(dir, []byte("blocked"), 0600); err != nil { t.Error(err) }
+					if err := os.RemoveAll(dir); err != nil {
+						t.Error(err)
+					}
+					if err := os.WriteFile(dir, []byte("blocked"), 0600); err != nil {
+						t.Error(err)
+					}
 				}
 				if tc.terminal != "" {
 					io.WriteString(w, "data: "+tc.terminal)
@@ -72,20 +76,32 @@ func TestGenerationFailureReports(t *testing.T) {
 				msg := record["msg"].(string)
 				switch msg {
 				case "auth.completed":
-					if record["authenticated"] == true { found[msg] = true }
+					if record["authenticated"] == true {
+						found[msg] = true
+					}
 				case "storage.completed":
-					if record["operation"] == "save_submission" && record["result"] == "success" { found["submission"] = true }
-					if record["operation"] == "save_reply" && record["result"] == "success" { found["saved"] = true }
+					if record["operation"] == "save_submission" && record["result"] == "success" {
+						found["submission"] = true
+					}
+					if record["operation"] == "save_reply" && record["result"] == "success" {
+						found["saved"] = true
+					}
 				case "inference.planned":
-					if record["max_tokens"] != float64(512) { t.Fatal("wrong effective budget", record) }
+					if record["max_tokens"] != float64(512) {
+						t.Fatal("wrong effective budget", record)
+					}
 					found[msg] = true
 				case "dependency.connected":
-					if record["status_code"] == float64(200) { found[msg] = true }
+					if record["status_code"] == float64(200) {
+						found[msg] = true
+					}
 				case "stream.terminated":
 					if record["finish_reason"] != tc.finish || record["terminal_marker"] != tc.done || record["output_bytes"] != float64(6) || record["error_reason"] != tc.reason {
 						t.Fatal("incorrect stream evidence", record)
 					}
-					if _, exists := record["observed_tokens"]; exists { t.Fatal("invented token count", record) }
+					if _, exists := record["observed_tokens"]; exists {
+						t.Fatal("invented token count", record)
+					}
 					found[msg] = true
 				case "operation failed":
 					failures[record["operation"].(string)] = true
@@ -95,7 +111,9 @@ func TestGenerationFailureReports(t *testing.T) {
 				case "request failed":
 					summaries++
 					persistence := "saved"
-					if tc.storageFails { persistence = "failed" }
+					if tc.storageFails {
+						persistence = "failed"
+					}
 					if record["status_code"] != float64(200) || record["outcome"] != "partial" || record["persistence"] != persistence || record["response_bytes"].(float64) <= 0 {
 						t.Fatal("wrong final outcome", record)
 					}
@@ -104,7 +122,9 @@ func TestGenerationFailureReports(t *testing.T) {
 				}
 			}
 			for _, key := range []string{"request routed", "auth.completed", "input.validated", "generation.admitted", "context.checked", "submission", "inference.planned", "dependency.connected", "stream.first_event", "stream.first_output", "stream.terminated", "reply.state", "render.completed", "generation.released"} {
-				if !found[key] { t.Errorf("missing diagnostic milestone %s", key) }
+				if !found[key] {
+					t.Errorf("missing diagnostic milestone %s", key)
+				}
 			}
 			if !failures["generate_reply"] || failures["save_reply"] != tc.storageFails || found["saved"] == tc.storageFails || summaries != 1 {
 				t.Fatal("missing failure or persistence evidence", failures, found, summaries)
@@ -143,7 +163,9 @@ func TestRecorderProtectsEarlyFailureAndExplicitRetention(t *testing.T) {
 	logger := slog.New(&requestHandler{recorder: f, output: f.output})
 	logger.Error("operation failed", "operation", "generate_reply")
 	f.finish(context.Background())
-	if output.Len() != 0 { t.Fatal("log level alone retained request") }
+	if output.Len() != 0 {
+		t.Fatal("log level alone retained request")
+	}
 
 	f = &requestRecorder{output: diagnosticSink(&output)}
 	logger = slog.New(&requestHandler{recorder: f, output: f.output})
@@ -165,7 +187,9 @@ func TestRecorderProtectsEarlyFailureAndExplicitRetention(t *testing.T) {
 	last := float64(0)
 	for _, record := range records {
 		seq, ok := record["sequence"].(float64)
-		if !ok || seq <= last { t.Fatal("invalid replay sequence", record) }
+		if !ok || seq <= last {
+			t.Fatal("invalid replay sequence", record)
+		}
 		last = seq
 		early = early || record["error_reason"] == "invalid_capacity"
 		late = late || record["error_reason"] == "missing_terminal_marker"

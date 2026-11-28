@@ -69,6 +69,9 @@ func (a *App) logInferencePlan(ctx context.Context, payload map[string]any, mode
 		attrs = append(attrs, slog.String("reasoning_effort", safeEnum("reasoning_effort", effort)))
 	}
 	if settings, ok := payload["chat_template_kwargs"].(map[string]any); ok {
+		if effort, ok := settings["reasoning_effort"].(string); ok {
+			attrs = append(attrs, slog.String("reasoning_effort", safeEnum("reasoning_effort", effort)))
+		}
 		for _, key := range []string{"enable_thinking", "preserve_thinking"} {
 			if value, ok := settings[key].(bool); ok {
 				attrs = append(attrs, slog.Bool(key, value))
@@ -108,7 +111,9 @@ func (a *App) contextJSON(ctx context.Context, resource, model string, body any,
 	logger.DebugContext(ctx, "dependency.started", "dependency", "inference", "operation", operation)
 	defer func() {
 		result := "success"
-		if outErr != nil { result = "failed" }
+		if outErr != nil {
+			result = "failed"
+		}
 		logger.DebugContext(ctx, "dependency.completed", "dependency", "inference", "operation", operation, "duration_ms", elapsedMS(started), "result", result)
 	}()
 	endpoint, err := a.contextURL(resource, model)
@@ -211,7 +216,9 @@ func (a *App) promptFits(ctx context.Context, c *Conversation, question string) 
 	capacity := a.contextCapacity(ctx, c.Model)
 	if capacity == 0 {
 		decision := "capacity_unknown"
-		if a.cfg.Backend == "openai" { decision = "not_supported" }
+		if a.cfg.Backend == "openai" {
+			decision = "not_supported"
+		}
 		requestLogger(ctx).DebugContext(ctx, "context.checked", "decision", decision, "accepted", true, "fallback", a.cfg.Backend != "openai")
 		return true
 	}
@@ -221,7 +228,9 @@ func (a *App) promptFits(ctx context.Context, c *Conversation, question string) 
 	// an upper bound, not a compulsory reservation for every answer.
 	accepted := count == nil || *count < capacity
 	attrs := []slog.Attr{slog.Int("capacity", capacity), slog.Bool("accepted", accepted), slog.Bool("count_known", count != nil), slog.Bool("fallback", count == nil)}
-	if count != nil { attrs = append(attrs, slog.Int("input_tokens", *count)) }
+	if count != nil {
+		attrs = append(attrs, slog.Int("input_tokens", *count))
+	}
 	requestLogger(ctx).LogAttrs(ctx, slog.LevelDebug, "context.checked", attrs...)
 	return accepted
 }

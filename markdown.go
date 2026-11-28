@@ -54,7 +54,9 @@ func (a *App) streamReply(ctx context.Context, c *Conversation, reply *Message, 
 	var snapshots, progressEvents, renderCount int
 	defer func() {
 		result := "success"
-		if outErr != nil { result = "failed" }
+		if outErr != nil {
+			result = "failed"
+		}
 		logger.DebugContext(ctx, "render.completed", "operation", "render_markdown", "duration_ms", elapsedMS(started), "render_ms", renderTime.Milliseconds(), "render_count", renderCount, "snapshots", snapshots, "progress_events", progressEvents, "output_bytes", len(reply.Content), "result", result)
 	}()
 	ctx, cancel := context.WithCancel(ctx)
@@ -98,7 +100,9 @@ func (a *App) streamReply(ctx context.Context, c *Conversation, reply *Message, 
 			return diagnose("rendering", "render_failed", "render", err)
 		}
 		dirty = false
-		if err := snapshot(html); err != nil { return err }
+		if err := snapshot(html); err != nil {
+			return err
+		}
 		snapshots++
 		return nil
 	}
@@ -109,7 +113,9 @@ func (a *App) streamReply(ctx context.Context, c *Conversation, reply *Message, 
 			if !ok {
 				inferenceErr := <-result
 				if err := flush(); err != nil {
-					if inferenceErr != nil { logFailure(ctx, "generate_reply", inferenceErr) }
+					if inferenceErr != nil {
+						logFailure(ctx, "generate_reply", inferenceErr)
+					}
 					return err
 				}
 				return inferenceErr

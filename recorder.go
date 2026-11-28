@@ -238,6 +238,9 @@ func (f *requestRecorder) finish(ctx context.Context) {
 		_ = entry.output.Handle(ctx, entry.record)
 	}
 	application := f.application
+	if slices.Contains(f.failures, "panic") {
+		application = "failed"
+	}
 	if application == "" {
 		switch {
 		case slices.Contains(f.failures, "panic"):

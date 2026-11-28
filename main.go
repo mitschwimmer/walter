@@ -206,6 +206,9 @@ func (a *App) remove(w http.ResponseWriter, r *http.Request, u string) {
 	err := a.store.Delete(u, r.PathValue("id"))
 	storageCompleted(r.Context(), "delete_conversation", started, 1, err)
 	if err != nil {
+		if !errors.Is(err, errMissing) {
+			requestOutcome(r.Context(), "failed", "failed", "")
+		}
 		a.storeError(w, r, err)
 		return
 	}

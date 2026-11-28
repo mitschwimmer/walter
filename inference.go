@@ -39,7 +39,14 @@ const maxSSEEventBytes = 1 << 20
 
 func consumeSSE(r io.Reader, consume func(string) error) error {
 	scan := bufio.NewScanner(r)
-	scan.Buffer(make([]byte, 4096), maxSSEEventBytes)
+	scan.Buffer(make([]byte, 4096), maxSSEEventBytes+1)
+	scan.Split(func(data []byte, atEOF bool) (int, []byte, error) {
+		advance, token, err := bufio.ScanLines(data, atEOF)
+		if len(token) > maxSSEEventBytes || (advance == 0 && len(data) >= maxSSEEventBytes) {
+			return 0, nil, diagnose("local_limit", "sse_event_too_large", "consume_stream", nil)
+		}
+		return advance, token, err
+	})
 	var lines []string
 	size := 0
 	for scan.Scan() {
@@ -64,6 +71,10 @@ func consumeSSE(r io.Reader, consume func(string) error) error {
 		}
 	}
 	if err := scan.Err(); err != nil {
+		var detail *diagnosticError
+		if errors.As(err, &detail) {
+			return err
+		}
 		return diagnose("upstream_protocol", "sse_read_failed", "consume_stream", err)
 	}
 	if len(lines) > 0 {
@@ -99,6 +110,9 @@ func inferenceClient(timeout time.Duration) *http.Client {
 }
 
 func (a *App) authorizeInference(req *http.Request) {
+	if id := requestCorrelationID(req.Context()); id != "" && a.cfg.Backend == "llamacpp" {
+		req.Header.Set("X-Walter-Request-ID", id)
+	}
 	if a.cfg.APIKey != "" {
 		req.Header.Set("Authorization", "Bearer "+a.cfg.APIKey)
 	}
@@ -293,7 +307,9 @@ func (a *App) infer(ctx context.Context, c *Conversation, delta func(string) err
 		}
 		if p := v.PromptProgress; p != nil && p.Total > 0 && p.Processed >= 0 && p.Processed <= p.Total && lastProgress.Phase != "thinking" {
 			prefillTotal, prefillProcessed = p.Total, p.Processed
-			if !answer && phase != "thinking" { setPhase("prefill") }
+			if !answer && phase != "thinking" {
+				setPhase("prefill")
+			}
 			percent := int(100 * float64(p.Processed) / float64(p.Total))
 			if lastProgress.Phase != "prefill" || percent >= lastProgress.Percent {
 				if err := report(inferenceProgress{Phase: "prefill", Percent: percent}); err != nil {
@@ -304,9 +320,13 @@ func (a *App) infer(ctx context.Context, c *Conversation, delta func(string) err
 		for _, choice := range v.Choices {
 			if choice.Delta.Reasoning != "" {
 				reasoningBytes += len(choice.Delta.Reasoning)
-				if !answer { setPhase("thinking") }
+				if !answer {
+					setPhase("thinking")
+				}
 				tokens := lastProgress.Tokens
-				if observedTokens != nil { tokens = max(tokens, *observedTokens) }
+				if observedTokens != nil {
+					tokens = max(tokens, *observedTokens)
+				}
 				if err := report(inferenceProgress{Phase: "thinking", Tokens: tokens}); err != nil {
 					return err
 				}
