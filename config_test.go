@@ -94,6 +94,13 @@ func TestProfileValidationAtStartup(t *testing.T) {
 		{"llama greedy", "llamacpp", `{"temperature":-1,"top_k":0,"min_p":1}`, true},
 		{"template extension", "llamacpp", `{"chat_template_kwargs":{"enable_thinking":false,"custom_template_flag":"value"}}`, true},
 		{"effort extension", "openai", `{"reasoning_effort":"provider-specific"}`, true},
+		{"Strata reasoning budget", "openai", `{"max_tokens":32768,"reasoning_budget_tokens":4096}`, true},
+		{"reasoning budget zero", "openai", `{"reasoning_budget_tokens":0}`, false},
+		{"reasoning budget negative", "openai", `{"reasoning_budget_tokens":-1}`, false},
+		{"reasoning budget fractional", "openai", `{"reasoning_budget_tokens":1.5}`, false},
+		{"reasoning budget type", "openai", `{"reasoning_budget_tokens":"4096"}`, false},
+		{"reasoning budget large", "openai", `{"reasoning_budget_tokens":2147483648}`, false},
+		{"reasoning budget backend", "llamacpp", `{"reasoning_budget_tokens":4096}`, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("WALTER_INFERENCE_BACKEND", tc.backend)

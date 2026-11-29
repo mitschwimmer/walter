@@ -127,6 +127,35 @@ func suite() rodtest.Runner {
 					return shot("error")
 				},
 			},
+			"chat.reply.output-limit": {
+				Fixture: "limited-reply", ContractFiles: contract, Serve: serve("limited-reply"),
+				InitScript: "Math.random = () => 0.25; Date.now = () => Date.parse('2026-10-16T18:00:00Z');",
+				Run: func(_ context.Context, page *rod.Page, shot func(string) error) error {
+					if err := waitView(page, "start"); err != nil {
+						return err
+					}
+					page.MustElement("#content").MustInput("Was ist Marmelade?")
+					page.MustElement("#thoughtful").MustClick()
+					if err := waitFor(page, `() => document.body?.dataset.view === 'conversation' &&
+                        document.querySelector('#content')?.disabled === false &&
+                        !document.querySelector('#error').hidden &&
+                        document.querySelector('.assistant small')?.textContent === 'Unvollständige Antwort'`); err != nil {
+						return err
+					}
+					if err := assertPage(page, `() => document.querySelector('#error-message').textContent.startsWith('Das Tokenbudget für diese Antwort wurde ausgeschöpft.') &&
+                        document.querySelector('#error-message').textContent.includes('Die bisherige Antwort wurde gespeichert.') &&
+                        document.querySelector('.assistant .message-content').textContent.includes('Marmelade ist ein süßer Aufstrich.') &&
+                        document.querySelector('#error-details').textContent.includes('output_limit_reached') &&
+                        document.querySelector('#error-details').textContent.includes('00000000000000000000000000000042') &&
+                        document.querySelector('#error-details').textContent.includes('Build: 10d95b1') &&
+                        document.querySelector('#error-details').textContent.includes('HTTP-Status: 200') &&
+                        document.querySelector('#copy-error').getBoundingClientRect().width > 0 &&
+                        document.documentElement.scrollWidth <= innerWidth`, "saved partial answer with token-limit explanation and diagnostic code"); err != nil {
+						return err
+					}
+					return shot("error")
+				},
+			},
 			"chat.reply.completed": {
 				Fixture: "completed-reply", ContractFiles: contract, Serve: serve("completed-reply"),
 				InitScript: "Math.random = () => 0.25;",

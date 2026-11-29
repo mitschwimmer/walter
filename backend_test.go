@@ -194,3 +194,26 @@ func TestInferenceAuthenticationOptional(t *testing.T) {
 		})
 	}
 }
+
+func TestStrataProfilePayload(t *testing.T) {
+	backendConfig(t)
+	t.Setenv("WALTER_QUICK_JSON", "{\"max_tokens\":32768,\"reasoning_budget_tokens\":512}")
+	t.Setenv("WALTER_THOUGHTFUL_JSON", "{\"max_tokens\":32768,\"reasoning_budget_tokens\":4096}")
+	cfg, err := config()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		mode   string
+		budget float64
+	}{{"quick", 512}, {"thoughtful", 4096}} {
+		t.Run(tc.mode, func(t *testing.T) {
+			a := &App{cfg: cfg}
+			c := fixture()
+			payload := a.inferencePayload(c, conversationMessages(c), tc.mode)
+			if payload["max_tokens"] != float64(32768) || payload["reasoning_budget_tokens"] != tc.budget {
+				t.Fatal("incorrect effective Strata profile", payload)
+			}
+		})
+	}
+}
